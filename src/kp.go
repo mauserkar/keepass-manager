@@ -75,7 +75,6 @@ import (
 	"sort"
 	"strings"
 	"syscall"
-	"unsafe"
 
 	"github.com/tobischo/gokeepasslib/v3"
 	w "github.com/tobischo/gokeepasslib/v3/wrappers"
@@ -343,12 +342,11 @@ func takeNoClipboard(args []string) []string {
 	return clean
 }
 
-// isTerminal reports whether standard input is a terminal. Linux-only, like
-// the flock usage above.
+// isTerminal reports whether standard input is a terminal. The ioctl request
+// itself is platform-specific and lives in the build-tagged termios files.
 func isTerminal() bool {
 	var termios syscall.Termios
-	_, _, errno := syscall.Syscall6(syscall.SYS_IOCTL, os.Stdin.Fd(), uintptr(syscall.TCGETS), uintptr(unsafe.Pointer(&termios)), 0, 0, 0)
-	return errno == 0
+	return getTermios(os.Stdin.Fd(), &termios) == nil
 }
 
 // readStdinLine reads one line from the shared stdin reader, trimming the
@@ -367,16 +365,16 @@ func promptPassword(prompt string) (string, error) {
 	fd := os.Stdin.Fd()
 
 	var oldState syscall.Termios
-	if _, _, errno := syscall.Syscall6(syscall.SYS_IOCTL, fd, uintptr(syscall.TCGETS), uintptr(unsafe.Pointer(&oldState)), 0, 0, 0); errno != 0 {
-		return "", fmt.Errorf("could not read terminal state: %v", errno)
+	if err := getTermios(fd, &oldState); err != nil {
+		return "", fmt.Errorf("could not read terminal state: %v", err)
 	}
 	newState := oldState
 	newState.Lflag &^= syscall.ECHO
-	if _, _, errno := syscall.Syscall6(syscall.SYS_IOCTL, fd, uintptr(syscall.TCSETS), uintptr(unsafe.Pointer(&newState)), 0, 0, 0); errno != 0 {
-		return "", fmt.Errorf("could not disable terminal echo: %v", errno)
+	if err := setTermios(fd, &newState); err != nil {
+		return "", fmt.Errorf("could not disable terminal echo: %v", err)
 	}
 	defer func() {
-		syscall.Syscall6(syscall.SYS_IOCTL, fd, uintptr(syscall.TCSETS), uintptr(unsafe.Pointer(&oldState)), 0, 0, 0)
+		setTermios(fd, &oldState)
 		fmt.Fprintln(os.Stderr)
 	}()
 
