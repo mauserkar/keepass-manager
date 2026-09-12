@@ -51,9 +51,11 @@
 //
 //	kp pass work/gmail
 //
-// A path with explicit groups must match that exact group path. A bare title
-// (no "/") is searched recursively across the database (case-insensitive,
-// first match).
+// A path with explicit groups must match that group path in structure: each
+// group and the title are matched case-insensitively (EqualFold), with no
+// cross-group fallback, so a missing "work/gmail" never resolves to
+// "personal/gmail". A bare title (no "/") is searched recursively across the
+// database (case-insensitive, first match).
 //
 // Environment variables
 //
@@ -303,7 +305,7 @@ func printUsage() {
 	fmt.Println("  kp show <entry/path>")
 	fmt.Println("  kp ls [path]")
 	fmt.Println("  kp find <text>                                              (searches entries whose title or path contains the text)")
-	fmt.Println("  kp attr <entry/path>                                        (lists all attributes)")
+	fmt.Println("  kp attr <entry/path>                                        (lists all attributes; protected ones marked \" (protected)\")")
 	fmt.Println("  kp attr <entry/path> -a <key>                               (prints/copies an attribute)")
 	fmt.Println("  kp setattr <entry/path> <key> <value>                       (creates or updates an attribute)")
 	fmt.Println("  kp setattr <entry/path> <key> -stdin                        (value read from stdin)")
@@ -314,8 +316,9 @@ func printUsage() {
 	fmt.Println("  kp block                                                    (blocks access to the database)")
 	fmt.Println("  kp unblock                                                  (restores access to the database)")
 	fmt.Println("  kp version                                                  (prints the version; also --version/-v)")
-	fmt.Println("  --auth-method <password|keyfile|both>                       (KEEPASS_AUTH_METHOD wins; default keyfile)")
-	fmt.Println("  --key-file <path>                                           (KEEPASS_KEY_FILE wins; default $HOME/.ssh/secrets.key)")
+	fmt.Println("  kp help                                                     (prints this help; also -h/--help)")
+	fmt.Println("  --auth-method <password|keyfile|both>                       (also --auth-method=<value>; KEEPASS_AUTH_METHOD wins; default keyfile)")
+	fmt.Println("  --key-file <path>                                           (also --key-file=<path>; KEEPASS_KEY_FILE wins; default $HOME/.ssh/secrets.key)")
 	fmt.Println("  --master-password                                           (KEEPASS_MASTER_PASSWORD wins; reads stdin or prompts)")
 	fmt.Println()
 }

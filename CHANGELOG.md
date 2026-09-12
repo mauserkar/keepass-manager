@@ -5,6 +5,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-09-12
+
+### Fixed
+
+- README build instructions now say `cd src`, matching the module location
+  (`src/go.mod`).
+- README clarifies that an explicit `group/subgroup/title` path matches
+  case-insensitively and structurally, with no cross-group fallback.
+- README documents `--no-clipboard` behavior outside `user`/`pass`/`attr -a`:
+  `add`/`set` reject it as an unknown option, `show`/`ls`/`find`/`rm`/`block`/
+  `unblock` ignore extra trailing args, and `setattr` parses it as a value or
+  option.
+- README subcommand list now includes `version` (`--version`/`-v`) and `help`
+  (`-h`/`--help`).
+- README documents the `--auth-method=`/`--key-file=` equals forms, the
+  `attr` `" (protected)"` marker, and the "no clipboard tool found" error when
+  `DISPLAY` is set but no clipboard tool is installed.
+- Built-in help text (`printUsage`) and the package doc comment in `src/kp.go`
+  now match the README: the case-insensitive structural path clarification, the
+  `attr` `" (protected)"` marker, the `help` line, and the
+  `--auth-method=`/`--key-file=` equals forms.
+
 ## [1.1.0] - 2026-09-12
 
 ### Added
@@ -24,6 +46,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kp version` (also `--version` / `-v`): prints the running version. The
   value defaults to `dev` and can be stamped at build time with
   `-ldflags "-X main.version=<value>"`.
+- CI workflow (`.github/workflows/ci.yml`) runs `gofmt -l`, `go vet ./...`, and
+  `go build ./...` from `src/` on every push and pull request, using the Go
+  version pinned in `src/go.mod`.
+- Release workflow (`.github/workflows/release.yml`) builds `kp` for linux and
+  darwin on amd64 and arm64 when a `v*` tag is pushed. Builds use
+  `CGO_ENABLED=0` and stamp the tag into the binary with
+  `-ldflags "-X main.version=<tag>"`, producing deterministic
+  `kp_<version>_<os>_<arch>` artifacts that are published as a GitHub Release.
+- macOS (`darwin`) build support: platform-specific termios helpers in
+  `src/termios_linux.go` and `src/termios_darwin.go`, selected by build tags,
+  implement the terminal ioctl calls so the shared code in `src/kp.go` stays
+  platform-neutral.
+- `TODO.md` documents the portability gaps: Windows remains unsupported
+  (`flock` locking, the termios password prompt, and the clipboard helpers),
+  and macOS builds depend on the termios split and ship unsigned/unnotarized.
 
 ### Changed
 
@@ -37,6 +74,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - README and built-in usage text document the new auth flags, the
   `block`/`unblock` commands, the `version` command, and the new environment
   variable.
+- The terminal ioctl logic in `src/kp.go` now calls `getTermios`/`setTermios`
+  instead of inlining `TCGETS`/`TCSETS`. Behavior on Linux is unchanged; the
+  darwin implementations use `TIOCGETA`/`TIOCSETA`.
 
 ## [1.0.0] - 2026-09-12
 

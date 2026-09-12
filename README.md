@@ -1,22 +1,26 @@
 # kp (Go) — KeePass client
 
-Go reimplementation of the `keepass.sh` script. Instead of invoking the
+Instead of invoking the
 `keepassxc-cli` binary via `exec`, it uses the [gokeepasslib](https://github.com/tobischo/gokeepasslib)
 library to read and write the `.kdbx` file directly from the Go binary itself.
 
 ## Build
 
+The module (`module kp`) lives in `src/`, so build from that directory:
+
 ```bash
+cd src
 go build -o kp .
 ```
 
-Requires Go >= 1.26.5, as declared in `go.mod`. The `gokeepasslib/v3`
+Requires Go >= 1.26.5, as declared in `src/go.mod`. The `gokeepasslib/v3`
 dependency is pinned to `v3.5.1`.
 
 To stamp a release version into the binary, override the `version` variable
-at link time (a plain build reports `dev`):
+at link time (a plain build reports `dev`), also from `src/`:
 
 ```bash
+cd src
 go build -ldflags "-X main.version=1.2.3" -o kp .
 ```
 
@@ -78,14 +82,18 @@ kp pass <path/entry> --no-clipboard    # print to stdout even if a graphical env
 
 `--no-clipboard` (accepted at any position on the command line) forces `user`,
 `pass`, and `attr -a` to print the value to standard output instead of copying
-it to the clipboard. Only those commands recognize it.
+it to the clipboard. Only those commands recognize it: other commands do not
+(`add`/`set` fail with `unknown option`; `show`/`ls`/`find`/`rm`/`block`/
+`unblock` silently ignore extra trailing arguments; `setattr` treats unknown
+tokens as a value or option per its own parsing).
 
 The auth flags are recognized in any position on every command and are stripped
 from the command arguments:
 
 * `--auth-method <password|keyfile|both>` sets the credential method (overridden
-  by `KEEPASS_AUTH_METHOD`).
+  by `KEEPASS_AUTH_METHOD`). The `--auth-method=<value>` form is also accepted.
 * `--key-file <path>` sets the key-file path (overridden by `KEEPASS_KEY_FILE`).
+  The `--key-file=<path>` form is also accepted.
 * `--master-password` supplies the master password. It takes no inline value:
   the bare form (or `--master-password -`) reads one line from standard input
   when it is not a terminal, or prompts without echo when it is. This keeps the
@@ -101,16 +109,20 @@ the entry value.
 For `setattr`, `-stdin` and `-p` are recognized in any order; the value is the
 first token that is not a flag.
 
+With `kp attr` and no `-a`, all attribute names are listed; protected fields
+(such as the password) are marked with ` (protected)`.
+
 `path/entry` supports nested groups via `/`, for example:
 
 ```bash
 kp pass work/gmail
 ```
 
-A path with explicit groups must match that exact group path. A bare title
-(`kp pass gmail`, no `/`) is searched for by title across the entire database
-(case-insensitive, first match). Explicit paths do not fall back to a
-different group, so a missing `work/gmail` never resolves to `personal/gmail`.
+A path with explicit groups must match that group path in structure: each
+group and the title are matched case-insensitively, but there is no
+cross-group fallback, so a missing `work/gmail` never resolves to
+`personal/gmail`. A bare title (`kp pass gmail`, no `/`) is searched for by
+title across the entire database (case-insensitive, first match).
 
 ### Database protection
 
@@ -183,7 +195,8 @@ the same as the original script:
 
 * If a graphical environment exists (`DISPLAY` or `WAYLAND_DISPLAY`), they copy the value
   to the clipboard using `pbcopy`, `xclip`, `xsel`, or `wl-copy` (whichever is
-  available first).
+  available first). If none of those tools is installed, the command fails with
+  `no clipboard tool found` rather than falling back to stdout.
 * If no graphical environment exists (for example, over SSH or from `cron`),
   they print the value to standard output.
 * The `--no-clipboard` argument forces stdout behavior even
@@ -201,8 +214,8 @@ the same as the original script:
   fields, and `setattr` to create or update them.
 * Only implements the subcommands `user`, `pass`, `show`, `ls` (`list`),
   `find` (`search`), `attr` (`attrs`), `setattr`, `add`, `set`, `rm`
-  (`del`/`delete`), and `block`/`unblock`; there is no generic passthrough to
-  `keepassxc-cli`.
+  (`del`/`delete`), `block`/`unblock`, and `version` (`--version`/`-v`), plus
+  `help` (`-h`/`--help`); there is no generic passthrough to `keepassxc-cli`.
 * Adds master-password authentication: the credentials presented when opening
   the database can be the key file, the master password, or both, selected
   with `KEEPASS_AUTH_METHOD`/`--auth-method`. The original script always opened
