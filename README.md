@@ -10,14 +10,8 @@ library to read and write the `.kdbx` file directly from the Go binary itself.
 go build -o kp .
 ```
 
-(Tested with Go 1.22 and `gokeepasslib/v3 v3.5.1`; `go.mod` pins that version
-because `v3.6+` requires Go ≥ 1.23. If you have Go 1.23+, you can update with
-
-```bash
-go get github.com/tobischo/gokeepasslib/v3@latest
-```
-
-).
+Requires Go >= 1.26.5, as declared in `go.mod`. The `gokeepasslib/v3`
+dependency is pinned to `v3.5.1`.
 
 ## Install
 
@@ -47,14 +41,19 @@ kp ls   [path]                         # list groups and entries (alphabetical o
 kp find <text>                         # search entries whose title or path contains the text
 kp attr <path/entry>                   # list all attributes
 kp attr <path/entry> -a <attribute>    # print (or copy) a specific attribute
+kp setattr <path/entry> <key> <value>  # create or update an attribute (-stdin, -p)
 kp add  <path/entry> -u <username> -p  # create an entry; the password is read from stdin
+kp set  <path/entry> -p                # update the password; read from stdin
 kp rm   <path/entry>                   # delete an entry
 kp pass <path/entry> --no-clipboard    # print to stdout even if a graphical environment is present
 ```
 
-`--no-clipboard` (accepted at any position on the command line)
-forces `user`, `pass`, and `attr -a` to print the value to standard output
-instead of copying it to the clipboard.
+`--no-clipboard` (accepted at any position on the command line) forces `user`,
+`pass`, and `attr -a` to print the value to standard output instead of copying
+it to the clipboard. Only those commands recognize it.
+
+For `setattr`, `-stdin` and `-p` are recognized in any order; the value is the
+first token that is not a flag.
 
 `path/entry` supports nested groups via `/`, for example:
 
@@ -62,8 +61,10 @@ instead of copying it to the clipboard.
 kp pass work/gmail
 ```
 
-If no group is specified (`kp pass gmail`), the entry is searched for by title
-across the entire database.
+A path with explicit groups must match that exact group path. A bare title
+(`kp pass gmail`, no `/`) is searched for by title across the entire database
+(case-insensitive, first match). Explicit paths do not fall back to a
+different group, so a missing `work/gmail` never resolves to `personal/gmail`.
 
 ### Examples
 
@@ -115,9 +116,11 @@ the same as the original script:
 * It does not depend on `keepassxc-cli`; access to the `.kdbx` database is done
   directly via `gokeepasslib`.
 * `add` creates groups automatically when they don't exist and saves the database
-  atomically using a temporary file and `rename`.
+  atomically using a temporary file and `rename`, preserving the original file
+  permissions. Write commands hold an exclusive lock (on a `<db>.lock` sidecar)
+  so concurrent writers cannot clobber each other.
 * Includes the `attr` command to list attributes or retrieve custom
-  fields.
+  fields, and `setattr` to create or update them.
 * Only implements the subcommands `user`, `pass`, `show`, `ls` (`list`),
-  `find` (`search`), `attr` (`attrs`), `add`, and `rm`; there is no generic
-  passthrough to `keepassxc-cli`.
+  `find` (`search`), `attr` (`attrs`), `setattr`, `add`, `set`, and `rm`
+  (`del`/`delete`); there is no generic passthrough to `keepassxc-cli`.

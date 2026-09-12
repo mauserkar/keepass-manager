@@ -23,7 +23,7 @@ gofmt -l .            # formatting (currently clean)
 - `go` is not always on `PATH` in this environment; it was found at
   `/usr/local/go/bin/go`.
 - `go.mod` declares `go 1.26.5`, so Go >= 1.26.5 is required to build.
-  `src/README.md` claiming "Tested with Go 1.22" is stale.
+  the root `README.md` reflects this.
 - `gokeepasslib/v3` is pinned to `v3.5.1`.
 
 ## Runtime / behavior gotchas
@@ -32,12 +32,15 @@ gofmt -l .            # formatting (currently clean)
   (default `$HOME/.ssh/secrets.key`) and `KEEPASS_DB_FILE`
   (default `$HOME/drive/secrets.kdbx`) are read in `run()`.
 - `user`, `pass`, and `attr -a` copy the secret to the clipboard when
-  `DISPLAY`/`WAYLAND_DISPLAY` is set; `--no-clipboard` (any position) forces
-  stdout. Tests/scripts must pass `--no-clipboard`.
-- `resolveEntry` first tries the exact `group/subgroup/title` path, then
-  falls back to a recursive case-insensitive title search. Ambiguous titles
-  resolve to the first match.
-- Writes are atomic: encode to `<db>.tmp` then `os.Rename` (see `saveDB`).
+  `DISPLAY`/`WAYLAND_DISPLAY` is set; `--no-clipboard` (any position, those
+  commands only) forces stdout. Tests/scripts must pass `--no-clipboard`.
+- `resolveEntry`: an explicit `group/subgroup/title` path must match exactly
+  (no cross-group fallback); a bare title is searched recursively
+  (case-insensitive, first match).
+- Write commands (`add`, `set`, `setattr`, `rm`) take an exclusive `flock` on
+  a `<db>.lock` sidecar for the process lifetime; reads are lock-free because
+  `saveDB` swaps the DB atomically via `<db>.tmp` + `os.Rename` while
+  preserving the original file mode.
 - The package doc comment mentions auto-creating a `~/go/bin/kp` symlink and
   editing `PATH`; `run()` does not implement this. Ignore that comment.
 

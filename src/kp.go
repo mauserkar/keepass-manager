@@ -18,13 +18,21 @@
 //	kp set     <entry/path> -p                          (updates the password; read from stdin)
 //	kp rm      <entry/path>                             (deletes an entry)
 //
+// For setattr, -stdin and -p are recognized in any order; the value is the
+// first token that is not a flag.
+//
 // For user, pass, and attr -a, the value is copied to the clipboard if a graphical
 // environment is available; add --no-clipboard (in any position) to force it to
-// be printed to stdout instead.
+// be printed to stdout instead. Only those commands recognize --no-clipboard;
+// elsewhere it is treated as a normal argument.
 //
 // "entry/path" supports nested groups separated by "/", e.g.:
 //
 //	kp pass work/gmail
+//
+// A path with explicit groups must match that exact group path. A bare title
+// (no "/") is searched recursively across the database (case-insensitive,
+// first match).
 //
 // Environment variables
 //
@@ -43,6 +51,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/tobischo/gokeepasslib/v3"
 	w "github.com/tobischo/gokeepasslib/v3/wrappers"
@@ -51,6 +60,11 @@ import (
 // noClipboard prevents clipboard copying and makes user/pass/attr -a
 // print to stdout, even when a graphical environment is available.
 var noClipboard bool
+
+// dbLockFile holds the exclusive lock on the database for the process
+// lifetime. It is kept at package level so it stays reachable and Go's
+// finalizer cannot close it (releasing the flock) before the command ends.
+var dbLockFile *os.File
 
 func main() {
 	if err := run(); err != nil {
@@ -70,19 +84,6 @@ func run() error {
 
 	args := os.Args[1:]
 
-	// --no-clipboard forces output to stdout instead of copying to the
-	// clipboard. It is accepted in any position and removed from the args.
-	clean := make([]string, 0, len(args))
-	for _, a := range args {
-		switch a {
-		case "--no-clipboard":
-			noClipboard = true
-		default:
-			clean = append(clean, a)
-		}
-	}
-	args = clean
-
 	if len(args) == 0 {
 		printUsage()
 		os.Exit(1)
@@ -93,9 +94,9 @@ func run() error {
 
 	switch cmd {
 	case "user":
-		return cmdShowField(dbFile, keyFile, rest, "UserName")
+		return cmdShowField(dbFile, keyFile, rest, "UserName", "user")
 	case "pass":
-		return cmdShowField(dbFile, keyFile, rest, "Password")
+		return cmdShowField(dbFile, keyFile, rest, "Password", "pass")
 	case "show":
 		return cmdShow(dbFile, keyFile, rest)
 	case "ls", "list":
@@ -122,7 +123,7 @@ func run() error {
 }
 
 func printUsage() {
-	fmt.Println("Usage, extra arg: --no-clipboard, env vars: KEEPASS_KEY_FILE, KEEPASS_DB_FILE")
+	fmt.Println("Usage; --no-clipboard applies to user, pass and attr -a; env vars: KEEPASS_KEY_FILE, KEEPASS_DB_FILE")
 	fmt.Println("  kp user <entry/path>")
 	fmt.Println("  kp pass <entry/path>")
 	fmt.Println("  kp show <entry/path>")
@@ -146,10 +147,58 @@ func envOr(key, def string) string {
 	return def
 }
 
+// takeNoClipboard removes --no-clipboard from args (in any position) and sets
+// noClipboard. Only the commands that can copy to the clipboard call it, so
+// other commands do not silently swallow the token.
+func takeNoClipboard(args []string) []string {
+	clean := make([]string, 0, len(args))
+	for _, a := range args {
+		if a == "--no-clipboard" {
+			noClipboard = true
+			continue
+		}
+		clean = append(clean, a)
+	}
+	return clean
+}
+
 // ---------------------------------------------------------------------
 // Database opening / saving
 // ---------------------------------------------------------------------
 
+// lockDB takes an exclusive advisory lock on a stable sidecar file next to
+// the database, so concurrent kp writers cannot interleave open->save cycles.
+// A sidecar is used instead of the database itself because saveDB replaces the
+// database via rename, and a lock on the old inode would not protect the new
+// one. The descriptor is stored in the package-level dbLockFile so Go's
+// finalizer cannot close it (and drop the lock) while the command is still
+// running; the OS releases the lock on process exit. Unix-only, like the
+// clipboard helpers below. Writers must call openDBLocked.
+func lockDB(dbFile string) error {
+	lockFile, err := os.OpenFile(dbFile+".lock", os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return fmt.Errorf("could not open lock file for %q: %w", dbFile, err)
+	}
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		lockFile.Close()
+		return fmt.Errorf("could not lock database %q: %w", dbFile, err)
+	}
+	dbLockFile = lockFile
+	return nil
+}
+
+// openDBLocked serializes writers by taking the database lock before reading,
+// then opens the database. Use it for any command that calls saveDB.
+func openDBLocked(dbFile, keyFile string) (*gokeepasslib.Database, error) {
+	if err := lockDB(dbFile); err != nil {
+		return nil, err
+	}
+	return openDB(dbFile, keyFile)
+}
+
+// openDB reads the database without locking. Safe for readers because saveDB
+// swaps the file atomically via rename, so readers only ever see a complete
+// old or new database.
 func openDB(dbFile, keyFile string) (*gokeepasslib.Database, error) {
 	credentials, err := gokeepasslib.NewKeyCredentials(keyFile)
 	if err != nil {
@@ -178,8 +227,15 @@ func saveDB(db *gokeepasslib.Database, dbFile string) error {
 		return fmt.Errorf("could not lock protected entries: %w", err)
 	}
 
+	// Preserve the original permissions; a secrets database is normally 0600,
+	// and os.Create would widen it to 0644 (0666 &^ umask).
+	mode := os.FileMode(0600)
+	if info, err := os.Stat(dbFile); err == nil {
+		mode = info.Mode().Perm()
+	}
+
 	tmp := dbFile + ".tmp"
-	file, err := os.Create(tmp)
+	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
 	if err != nil {
 		return fmt.Errorf("could not create temporary file: %w", err)
 	}
@@ -193,6 +249,11 @@ func saveDB(db *gokeepasslib.Database, dbFile string) error {
 	if err := file.Close(); err != nil {
 		os.Remove(tmp)
 		return err
+	}
+	// A pre-existing temp file keeps its own mode, so enforce the intended one.
+	if err := os.Chmod(tmp, mode); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("could not set permissions on temporary file: %w", err)
 	}
 	if err := os.Rename(tmp, dbFile); err != nil {
 		return fmt.Errorf("could not replace %q: %w", dbFile, err)
@@ -273,8 +334,11 @@ func findEntryRecursive(group *gokeepasslib.Group, title string) *gokeepasslib.E
 	return nil
 }
 
-// resolveEntry first searches by the exact path (groups + title), and if it
-// cannot find it, falls back to a recursive title search across the database.
+// resolveEntry resolves an entry by path. A path with explicit group parts
+// ("group/subgroup/title") must match that exact group path; a bare title
+// ("gmail") is searched recursively across the database (case-insensitive,
+// first match). There is no cross-group fallback for explicit paths, so a
+// missing work/gmail never resolves to personal/gmail.
 func resolveEntry(root *gokeepasslib.Group, path string) (*gokeepasslib.Entry, error) {
 	groupParts, title := splitPath(path)
 	if title == "" {
@@ -282,11 +346,14 @@ func resolveEntry(root *gokeepasslib.Group, path string) (*gokeepasslib.Entry, e
 	}
 
 	if len(groupParts) > 0 {
-		if group := findGroup(root, groupParts); group != nil {
-			if e := findEntryInGroup(group, title); e != nil {
-				return e, nil
-			}
+		group := findGroup(root, groupParts)
+		if group == nil {
+			return nil, fmt.Errorf("entry not found: %s", path)
 		}
+		if e := findEntryInGroup(group, title); e != nil {
+			return e, nil
+		}
+		return nil, fmt.Errorf("entry not found: %s", path)
 	}
 
 	if e := findEntryRecursive(root, title); e != nil {
@@ -294,6 +361,15 @@ func resolveEntry(root *gokeepasslib.Group, path string) (*gokeepasslib.Entry, e
 	}
 
 	return nil, fmt.Errorf("entry not found: %s", path)
+}
+
+// rootGroup returns the database's root group, or an error when the database
+// has no groups at all.
+func rootGroup(db *gokeepasslib.Database) (*gokeepasslib.Group, error) {
+	if len(db.Content.Root.Groups) == 0 {
+		return nil, fmt.Errorf("database has no root group")
+	}
+	return &db.Content.Root.Groups[0], nil
 }
 
 func fieldValue(entry *gokeepasslib.Entry, key string) string {
@@ -308,16 +384,22 @@ func fieldValue(entry *gokeepasslib.Entry, key string) string {
 // Commands
 // ---------------------------------------------------------------------
 
-func cmdShowField(dbFile, keyFile string, args []string, field string) error {
+func cmdShowField(dbFile, keyFile string, args []string, field, cmd string) error {
+	args = takeNoClipboard(args)
 	if len(args) < 1 {
-		return fmt.Errorf("usage: kp %s <entry/path>", strings.ToLower(field))
+		return fmt.Errorf("usage: kp %s <entry/path>", cmd)
 	}
 	db, err := openDB(dbFile, keyFile)
 	if err != nil {
 		return err
 	}
 
-	entry, err := resolveEntry(&db.Content.Root.Groups[0], args[0])
+	root, err := rootGroup(db)
+	if err != nil {
+		return err
+	}
+
+	entry, err := resolveEntry(root, args[0])
 	if err != nil {
 		return err
 	}
@@ -344,7 +426,12 @@ func cmdShow(dbFile, keyFile string, args []string) error {
 		return err
 	}
 
-	entry, err := resolveEntry(&db.Content.Root.Groups[0], args[0])
+	root, err := rootGroup(db)
+	if err != nil {
+		return err
+	}
+
+	entry, err := resolveEntry(root, args[0])
 	if err != nil {
 		return err
 	}
@@ -361,6 +448,7 @@ func cmdShow(dbFile, keyFile string, args []string) error {
 // custom ones, or prints/copies the value of a specific one with -a <key>.
 // Equivalent to `keepassxc-cli attr <entry>` / `attr <entry> -a <key>`.
 func cmdAttr(dbFile, keyFile string, args []string) error {
+	args = takeNoClipboard(args)
 	if len(args) < 1 {
 		return fmt.Errorf("usage: kp attr <entry/path> [-a <key>]")
 	}
@@ -386,7 +474,12 @@ func cmdAttr(dbFile, keyFile string, args []string) error {
 		return err
 	}
 
-	entry, err := resolveEntry(&db.Content.Root.Groups[0], path)
+	root, err := rootGroup(db)
+	if err != nil {
+		return err
+	}
+
+	entry, err := resolveEntry(root, path)
 	if err != nil {
 		return err
 	}
@@ -437,24 +530,27 @@ func cmdSetAttr(dbFile, keyFile string, args []string) error {
 	var value string
 	fromStdin := false
 	protected := false
-
-	if len(rest) > 0 && rest[0] == "-stdin" {
-		fromStdin = true
-		rest = rest[1:]
-	} else if len(rest) > 0 {
-		value = rest[0]
-		rest = rest[1:]
-	} else {
-		return fmt.Errorf("missing value: use <value> or -stdin")
-	}
+	haveValue := false
 
 	for _, opt := range rest {
-		switch opt {
-		case "-p":
+		switch {
+		case opt == "-stdin":
+			fromStdin = true
+		case opt == "-p":
 			protected = true
+		case !haveValue:
+			value = opt
+			haveValue = true
 		default:
 			return fmt.Errorf("unknown option: %s", opt)
 		}
+	}
+
+	if fromStdin && haveValue {
+		return fmt.Errorf("cannot use -stdin together with a value")
+	}
+	if !haveValue && !fromStdin {
+		return fmt.Errorf("missing value: use <value> or -stdin")
 	}
 
 	if fromStdin {
@@ -463,12 +559,17 @@ func cmdSetAttr(dbFile, keyFile string, args []string) error {
 		value = strings.TrimRight(line, "\r\n")
 	}
 
-	db, err := openDB(dbFile, keyFile)
+	db, err := openDBLocked(dbFile, keyFile)
 	if err != nil {
 		return err
 	}
 
-	entry, err := resolveEntry(&db.Content.Root.Groups[0], path)
+	root, err := rootGroup(db)
+	if err != nil {
+		return err
+	}
+
+	entry, err := resolveEntry(root, path)
 	if err != nil {
 		return err
 	}
@@ -511,7 +612,10 @@ func cmdList(dbFile, keyFile string, args []string) error {
 		return err
 	}
 
-	root := &db.Content.Root.Groups[0]
+	root, err := rootGroup(db)
+	if err != nil {
+		return err
+	}
 	target := root
 	if len(args) > 0 && args[0] != "" {
 		parts := strings.Split(strings.Trim(args[0], "/"), "/")
@@ -581,7 +685,10 @@ func cmdFind(dbFile, keyFile string, args []string) error {
 	}
 	lowerQuery := strings.ToLower(query)
 
-	root := &db.Content.Root.Groups[0]
+	root, err := rootGroup(db)
+	if err != nil {
+		return err
+	}
 	var matches []string
 	collectMatchingPaths(root, "", lowerQuery, &matches)
 	if len(matches) == 0 {
@@ -641,7 +748,7 @@ func cmdAdd(dbFile, keyFile string, args []string) error {
 		password = strings.TrimRight(line, "\r\n")
 	}
 
-	db, err := openDB(dbFile, keyFile)
+	db, err := openDBLocked(dbFile, keyFile)
 	if err != nil {
 		return err
 	}
@@ -651,7 +758,10 @@ func cmdAdd(dbFile, keyFile string, args []string) error {
 		return fmt.Errorf("empty entry path")
 	}
 
-	root := &db.Content.Root.Groups[0]
+	root, err := rootGroup(db)
+	if err != nil {
+		return err
+	}
 	group := findOrCreateGroup(root, groupParts)
 
 	if e := findEntryInGroup(group, title); e != nil {
@@ -700,12 +810,17 @@ func cmdSet(dbFile, keyFile string, args []string) error {
 	line, _ := reader.ReadString('\n')
 	password := strings.TrimRight(line, "\r\n")
 
-	db, err := openDB(dbFile, keyFile)
+	db, err := openDBLocked(dbFile, keyFile)
 	if err != nil {
 		return err
 	}
 
-	entry, err := resolveEntry(&db.Content.Root.Groups[0], path)
+	root, err := rootGroup(db)
+	if err != nil {
+		return err
+	}
+
+	entry, err := resolveEntry(root, path)
 	if err != nil {
 		return err
 	}
@@ -732,20 +847,21 @@ func cmdSet(dbFile, keyFile string, args []string) error {
 	return nil
 }
 
-// findEntryParent searches for an entry by exact path (groups + title) or, if not
-// found, recursively by title across the database; it also returns the
-// group containing it so it can be deleted.
+// findEntryParent returns the group containing the entry identified by path,
+// along with the entry itself. Like resolveEntry, an explicit group path must
+// match exactly (no cross-group fallback), while a bare title is searched
+// recursively across the database.
 func findEntryParent(root *gokeepasslib.Group, path string) (*gokeepasslib.Group, *gokeepasslib.Entry) {
 	groupParts, title := splitPath(path)
 	if title == "" {
 		return nil, nil
 	}
 	if len(groupParts) > 0 {
-		if group := findGroup(root, groupParts); group != nil {
-			if e := findEntryInGroup(group, title); e != nil {
-				return group, e
-			}
+		group := findGroup(root, groupParts)
+		if group == nil {
+			return nil, nil
 		}
+		return group, findEntryInGroup(group, title)
 	}
 	return findEntryParentRecursive(root, title)
 }
@@ -769,12 +885,15 @@ func cmdRm(dbFile, keyFile string, args []string) error {
 	}
 
 	path := args[0]
-	db, err := openDB(dbFile, keyFile)
+	db, err := openDBLocked(dbFile, keyFile)
 	if err != nil {
 		return err
 	}
 
-	root := &db.Content.Root.Groups[0]
+	root, err := rootGroup(db)
+	if err != nil {
+		return err
+	}
 	group, entry := findEntryParent(root, path)
 	if entry == nil {
 		return fmt.Errorf("entry not found: %s", path)
