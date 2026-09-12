@@ -13,6 +13,13 @@ go build -o kp .
 Requires Go >= 1.26.5, as declared in `go.mod`. The `gokeepasslib/v3`
 dependency is pinned to `v3.5.1`.
 
+To stamp a release version into the binary, override the `version` variable
+at link time (a plain build reports `dev`):
+
+```bash
+go build -ldflags "-X main.version=1.2.3" -o kp .
+```
+
 ## Install
 
 Copy the binary to any directory included in your `$PATH`, for example:
@@ -23,13 +30,31 @@ install -m755 kp ~/go/bin/kp
 
 ## Environment variables
 
-| Variable           | Default                                              |
-| ------------------ | ----------------------------------------------------- |
-| `KEEPASS_KEY_FILE` | `$HOME/.ssh/secrets.key`                              |
-| `KEEPASS_DB_FILE`  | `$HOME/drive/secrets.kdbx` |
+| Variable                  | Default                    |
+| ------------------------- | -------------------------- |
+| `KEEPASS_DB_FILE`         | `$HOME/drive/secrets.kdbx` |
+| `KEEPASS_AUTH_METHOD`     | `keyfile`                  |
+| `KEEPASS_KEY_FILE`        | `$HOME/.ssh/secrets.key`   |
+| `KEEPASS_MASTER_PASSWORD` | (none)                     |
 
-Authentication is done solely via a **key file** (no master password),
-just like the original script (`--no-password -k "$KEEPASS_KEY_FILE"`).
+`KEEPASS_AUTH_METHOD` selects the credentials presented when opening the
+database:
+
+* `keyfile` — key file only (the default, matching the original script's
+  `--no-password -k "$KEEPASS_KEY_FILE"`).
+* `password` — master password only.
+* `both` — master password plus key file.
+
+When the resolved method needs a password (`password` or `both`), it is taken
+from `KEEPASS_MASTER_PASSWORD` when set and non-empty; otherwise from
+`--master-password`. If neither supplies one, the command fails with a clear
+error and no prompt is issued.
+
+Environment variables always win over the equivalent CLI flag:
+
+* Method: `KEEPASS_AUTH_METHOD` > `--auth-method` > default `keyfile`.
+* Key file: `KEEPASS_KEY_FILE` > `--key-file` > default `$HOME/.ssh/secrets.key`.
+* Password: `KEEPASS_MASTER_PASSWORD` > `--master-password` > error.
 
 ## Usage
 
@@ -45,12 +70,33 @@ kp setattr <path/entry> <key> <value>  # create or update an attribute (-stdin, 
 kp add  <path/entry> -u <username> -p  # create an entry; the password is read from stdin
 kp set  <path/entry> -p                # update the password; read from stdin
 kp rm   <path/entry>                   # delete an entry
+kp block                               # block access to the database (cooperative lock)
+kp unblock                             # restore access to the database
+kp version                             # print the version (also --version / -v)
 kp pass <path/entry> --no-clipboard    # print to stdout even if a graphical environment is present
 ```
 
 `--no-clipboard` (accepted at any position on the command line) forces `user`,
 `pass`, and `attr -a` to print the value to standard output instead of copying
 it to the clipboard. Only those commands recognize it.
+
+The auth flags are recognized in any position on every command and are stripped
+from the command arguments:
+
+* `--auth-method <password|keyfile|both>` sets the credential method (overridden
+  by `KEEPASS_AUTH_METHOD`).
+* `--key-file <path>` sets the key-file path (overridden by `KEEPASS_KEY_FILE`).
+* `--master-password` supplies the master password. It takes no inline value:
+  the bare form (or `--master-password -`) reads one line from standard input
+  when it is not a terminal, or prompts without echo when it is. This keeps the
+  password out of `ps` output and shell history; `--master-password=secret` is
+  rejected.
+
+Because `--master-password` reads from standard input, it cannot be combined
+with `add -p`, `set -p`, or `setattr -stdin` on piped (non-TTY) stdin, where the
+same stream is used for entry data. Supply the master password through
+`KEEPASS_MASTER_PASSWORD` instead; the piped input is then consumed solely as
+the entry value.
 
 For `setattr`, `-stdin` and `-p` are recognized in any order; the value is the
 first token that is not a flag.
@@ -65,6 +111,26 @@ A path with explicit groups must match that exact group path. A bare title
 (`kp pass gmail`, no `/`) is searched for by title across the entire database
 (case-insensitive, first match). Explicit paths do not fall back to a
 different group, so a missing `work/gmail` never resolves to `personal/gmail`.
+
+### Database protection
+
+`kp block` and `kp unblock` implement a cooperative access block. While the
+sentinel file `<db>.blocked` exists next to the database, every command that
+opens the database fails with `database is blocked: run 'kp unblock' to restore
+access`; `unblock` is the only command that bypasses the check.
+
+Both commands first verify the currently configured credentials with a
+read-only, lock-free open, and never modify the `.kdbx` file or its credentials:
+
+* `kp block` fails if the database is already blocked, verifies the credentials,
+  then creates `<db>.blocked` with mode `0600`.
+* `kp unblock` fails if the database is not blocked, verifies the credentials,
+  then removes `<db>.blocked`.
+
+This is a cooperative lock, not a security boundary: it is enforced only by
+`kp` itself, and deleting `<db>.blocked` by any other means (for example
+`rm <db>.blocked`) lifts the block. The sentinel is derived from the resolved
+`KEEPASS_DB_FILE` path, so moving the database requires re-blocking it.
 
 ### Examples
 
@@ -98,6 +164,18 @@ Delete an entry:
 kp rm work/gmail
 ```
 
+Block access to the database:
+
+```bash
+kp block
+```
+
+Restore access:
+
+```bash
+kp unblock
+```
+
 ## Clipboard
 
 Commands that return a value (`user`, `pass`, and `attr -a`) behave
@@ -122,5 +200,15 @@ the same as the original script:
 * Includes the `attr` command to list attributes or retrieve custom
   fields, and `setattr` to create or update them.
 * Only implements the subcommands `user`, `pass`, `show`, `ls` (`list`),
-  `find` (`search`), `attr` (`attrs`), `setattr`, `add`, `set`, and `rm`
-  (`del`/`delete`); there is no generic passthrough to `keepassxc-cli`.
+  `find` (`search`), `attr` (`attrs`), `setattr`, `add`, `set`, `rm`
+  (`del`/`delete`), and `block`/`unblock`; there is no generic passthrough to
+  `keepassxc-cli`.
+* Adds master-password authentication: the credentials presented when opening
+  the database can be the key file, the master password, or both, selected
+  with `KEEPASS_AUTH_METHOD`/`--auth-method`. The original script always opened
+  the database with the key file only.
+* `kp block`/`kp unblock` implement a cooperative access block via a
+  `<db>.blocked` sentinel file: while it exists, `kp` refuses to open the
+  database. The `.kdbx` file and its credentials are never modified, and the
+  block is not a security boundary (anyone who can delete the sentinel can
+  lift it).

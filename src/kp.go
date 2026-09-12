@@ -17,6 +17,27 @@
 //	kp add     <entry/path> -u <username> -p            (password read from stdin)
 //	kp set     <entry/path> -p                          (updates the password; read from stdin)
 //	kp rm      <entry/path>                             (deletes an entry)
+//	kp block                                            (blocks access to the database)
+//	kp unblock                                          (restores access to the database)
+//	kp version                                          (prints the version; also --version/-v)
+//
+// Authentication is resolved once per invocation and used by every command.
+// The method is KEEPASS_AUTH_METHOD (password | keyfile | both) when set,
+// otherwise --auth-method when given, otherwise "keyfile". The key file is
+// KEEPASS_KEY_FILE when set, otherwise --key-file when given, otherwise
+// $HOME/.ssh/secrets.key. When the method needs a password it is taken from
+// KEEPASS_MASTER_PASSWORD when set and non-empty, otherwise from
+// --master-password; when neither supplies one the command fails. Environment
+// variables win over flags. The auth flags are recognized in any position on
+// every command and stripped from the command arguments.
+//
+// --master-password takes no inline value, so the password is never visible
+// via ps or shell history: only the bare form or "--master-password -" is
+// valid. It reads one line from stdin when stdin is not a TTY, or prompts
+// without echo on a TTY. It is never printed or logged. Commands that read
+// entry data from stdin (add -p, set -p, setattr -stdin) cannot also read the
+// master password from piped stdin: that combination fails and the master
+// password must be supplied through KEEPASS_MASTER_PASSWORD.
 //
 // For setattr, -stdin and -p are recognized in any order; the value is the
 // first token that is not a flag.
@@ -36,8 +57,10 @@
 //
 // Environment variables
 //
-//	KEEPASS_KEY_FILE    -> $HOME/.ssh/secrets.key
-//	KEEPASS_DB_FILE     -> $HOME/drive/secrets.kdbx
+//	KEEPASS_AUTH_METHOD      -> keyfile (password | keyfile | both)
+//	KEEPASS_KEY_FILE         -> $HOME/.ssh/secrets.key
+//	KEEPASS_MASTER_PASSWORD  -> (none; required when the method is password/both)
+//	KEEPASS_DB_FILE          -> $HOME/drive/secrets.kdbx
 //
 // PATH installation: upon execution, if ~/go/bin/kp does not exist,
 // a symlink to the current binary is created and ~/.local/bin is added to the PATH in
@@ -52,10 +75,16 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"unsafe"
 
 	"github.com/tobischo/gokeepasslib/v3"
 	w "github.com/tobischo/gokeepasslib/v3/wrappers"
 )
+
+// version is the build version reported by `kp version`. It defaults to
+// "dev" and is overridden at build time with
+// -ldflags "-X main.version=<value>".
+var version = "dev"
 
 // noClipboard prevents clipboard copying and makes user/pass/attr -a
 // print to stdout, even when a graphical environment is available.
@@ -65,6 +94,23 @@ var noClipboard bool
 // lifetime. It is kept at package level so it stays reachable and Go's
 // finalizer cannot close it (releasing the flock) before the command ends.
 var dbLockFile *os.File
+
+// stdinReader is the single buffered reader over os.Stdin. Every stdin read
+// (master password and entry data) goes through it, so reading a master
+// password before entry data cannot drop bytes buffered ahead of the line.
+var stdinReader = bufio.NewReader(os.Stdin)
+
+// authConfig holds the credentials resolved once in run() and used by every
+// command that opens the database.
+type authConfig struct {
+	method   string // "keyfile", "password", or "both"
+	keyFile  string
+	password string
+	// passwordSet reports whether password was supplied by the environment or
+	// by --master-password. It stays false for the default keyfile method when
+	// no password source was given.
+	passwordSet bool
+}
 
 func main() {
 	if err := run(); err != nil {
@@ -79,7 +125,6 @@ func run() error {
 		return fmt.Errorf("could not determine $HOME: %w", err)
 	}
 
-	keyFile := envOr("KEEPASS_KEY_FILE", filepath.Join(home, ".ssh", "secrets.key"))
 	dbFile := envOr("KEEPASS_DB_FILE", filepath.Join(home, "drive", "secrets.kdbx"))
 
 	args := os.Args[1:]
@@ -89,30 +134,150 @@ func run() error {
 		os.Exit(1)
 	}
 
-	cmd := args[0]
-	rest := args[1:]
+	// Strip the auth flags from any position. Environment variables win over
+	// flags, so the flag values below are only fallbacks. A bad value fails
+	// here, before any file I/O.
+	var (
+		flagMethod        string
+		flagKeyFile       string
+		masterPasswordSet bool
+	)
+	clean := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--auth-method":
+			if i+1 >= len(args) {
+				return fmt.Errorf("missing value for --auth-method")
+			}
+			flagMethod = args[i+1]
+			i++
+		case strings.HasPrefix(arg, "--auth-method="):
+			flagMethod = strings.TrimPrefix(arg, "--auth-method=")
+		case arg == "--key-file":
+			if i+1 >= len(args) {
+				return fmt.Errorf("missing value for --key-file")
+			}
+			flagKeyFile = args[i+1]
+			i++
+		case strings.HasPrefix(arg, "--key-file="):
+			flagKeyFile = strings.TrimPrefix(arg, "--key-file=")
+		case arg == "--master-password":
+			masterPasswordSet = true
+			// The explicit "-" marker is accepted but the following token is
+			// never consumed as a password value.
+			if i+1 < len(args) && args[i+1] == "-" {
+				i++
+			}
+		case strings.HasPrefix(arg, "--master-password="):
+			return fmt.Errorf("--master-password does not take an inline value; use '--master-password' (stdin or prompt)")
+		default:
+			clean = append(clean, arg)
+		}
+	}
+
+	if len(clean) == 0 {
+		printUsage()
+		return fmt.Errorf("missing command")
+	}
+	cmd := clean[0]
+	rest := clean[1:]
+
+	method := envOr("KEEPASS_AUTH_METHOD", flagMethod)
+	if method == "" {
+		method = "keyfile"
+	}
+	method = strings.ToLower(method)
+	switch method {
+	case "password", "keyfile", "both":
+	default:
+		return fmt.Errorf("invalid auth method %q: valid values are password, keyfile, both", method)
+	}
+
+	keyFile := envOr("KEEPASS_KEY_FILE", flagKeyFile)
+	if keyFile == "" {
+		keyFile = filepath.Join(home, ".ssh", "secrets.key")
+	}
+
+	// Refuse access while the database is blocked. unblock bypasses this;
+	// block does its own check to report the "already blocked" case.
+	switch cmd {
+	case "user", "pass", "show", "ls", "list", "find", "search",
+		"add", "set", "rm", "del", "delete", "attr", "attrs", "setattr":
+		if err := requireUnblocked(dbFile); err != nil {
+			return err
+		}
+	}
+
+	// Entry-data stdin commands cannot also read the master password from the
+	// same piped stream. A TTY can serve both (prompt, then entry read).
+	needsEntryStdin := false
+	switch cmd {
+	case "add", "set":
+		needsEntryStdin = containsArg(rest, "-p")
+	case "setattr":
+		needsEntryStdin = containsArg(rest, "-stdin")
+	}
+
+	auth := authConfig{method: method, keyFile: keyFile}
+	envPassword := os.Getenv("KEEPASS_MASTER_PASSWORD")
+
+	if masterPasswordSet && needsEntryStdin && !isTerminal() && envPassword == "" {
+		return fmt.Errorf("cannot read the master password and entry data from the same stdin; set KEEPASS_MASTER_PASSWORD for the master password")
+	}
+
+	// Resolve the password before dispatch so it is always read before
+	// entry-data stdin.
+	needsPassword := method == "password" || method == "both"
+	if needsPassword {
+		switch {
+		case envPassword != "":
+			auth.password, auth.passwordSet = envPassword, true
+		case masterPasswordSet:
+			if isTerminal() {
+				auth.password, err = promptPassword("Master password: ")
+			} else {
+				auth.password, err = readStdinLine()
+			}
+			if err != nil {
+				return fmt.Errorf("could not read master password: %w", err)
+			}
+			auth.passwordSet = true
+		}
+	}
+
+	if needsPassword && !auth.passwordSet {
+		return fmt.Errorf("auth method %q requires a master password: set KEEPASS_MASTER_PASSWORD or pass --master-password", method)
+	}
 
 	switch cmd {
 	case "user":
-		return cmdShowField(dbFile, keyFile, rest, "UserName", "user")
+		return cmdShowField(dbFile, auth, rest, "UserName", "user")
 	case "pass":
-		return cmdShowField(dbFile, keyFile, rest, "Password", "pass")
+		return cmdShowField(dbFile, auth, rest, "Password", "pass")
 	case "show":
-		return cmdShow(dbFile, keyFile, rest)
+		return cmdShow(dbFile, auth, rest)
 	case "ls", "list":
-		return cmdList(dbFile, keyFile, rest)
+		return cmdList(dbFile, auth, rest)
 	case "find", "search":
-		return cmdFind(dbFile, keyFile, rest)
+		return cmdFind(dbFile, auth, rest)
 	case "add":
-		return cmdAdd(dbFile, keyFile, rest)
+		return cmdAdd(dbFile, auth, rest)
 	case "set":
-		return cmdSet(dbFile, keyFile, rest)
+		return cmdSet(dbFile, auth, rest)
 	case "rm", "del", "delete":
-		return cmdRm(dbFile, keyFile, rest)
+		return cmdRm(dbFile, auth, rest)
 	case "attr", "attrs":
-		return cmdAttr(dbFile, keyFile, rest)
+		return cmdAttr(dbFile, auth, rest)
 	case "setattr":
-		return cmdSetAttr(dbFile, keyFile, rest)
+		return cmdSetAttr(dbFile, auth, rest)
+	case "block":
+		return cmdBlock(dbFile, auth, rest)
+	case "unblock":
+		return cmdUnblock(dbFile, auth, rest)
+	case "version", "-v", "--version":
+		fmt.Println(version)
+		return nil
 	case "-h", "--help", "help":
 		printUsage()
 		return nil
@@ -122,8 +287,18 @@ func run() error {
 	}
 }
 
+// containsArg reports whether args contains want as an exact token.
+func containsArg(args []string, want string) bool {
+	for _, arg := range args {
+		if arg == want {
+			return true
+		}
+	}
+	return false
+}
+
 func printUsage() {
-	fmt.Println("Usage; --no-clipboard applies to user, pass and attr -a; env vars: KEEPASS_KEY_FILE, KEEPASS_DB_FILE")
+	fmt.Println("Usage; --no-clipboard applies to user, pass and attr -a; env vars: KEEPASS_DB_FILE, KEEPASS_AUTH_METHOD, KEEPASS_KEY_FILE, KEEPASS_MASTER_PASSWORD")
 	fmt.Println("  kp user <entry/path>")
 	fmt.Println("  kp pass <entry/path>")
 	fmt.Println("  kp show <entry/path>")
@@ -137,6 +312,12 @@ func printUsage() {
 	fmt.Println("  kp add <entry/path> -u <username> -p                        (password from stdin)")
 	fmt.Println("  kp set <entry/path> -p                                      (updates the password; read from stdin)")
 	fmt.Println("  kp rm <entry/path>                                          (deletes an entry)")
+	fmt.Println("  kp block                                                    (blocks access to the database)")
+	fmt.Println("  kp unblock                                                  (restores access to the database)")
+	fmt.Println("  kp version                                                  (prints the version; also --version/-v)")
+	fmt.Println("  --auth-method <password|keyfile|both>                       (KEEPASS_AUTH_METHOD wins; default keyfile)")
+	fmt.Println("  --key-file <path>                                           (KEEPASS_KEY_FILE wins; default $HOME/.ssh/secrets.key)")
+	fmt.Println("  --master-password                                           (KEEPASS_MASTER_PASSWORD wins; reads stdin or prompts)")
 	fmt.Println()
 }
 
@@ -162,9 +343,67 @@ func takeNoClipboard(args []string) []string {
 	return clean
 }
 
+// isTerminal reports whether standard input is a terminal. Linux-only, like
+// the flock usage above.
+func isTerminal() bool {
+	var termios syscall.Termios
+	_, _, errno := syscall.Syscall6(syscall.SYS_IOCTL, os.Stdin.Fd(), uintptr(syscall.TCGETS), uintptr(unsafe.Pointer(&termios)), 0, 0, 0)
+	return errno == 0
+}
+
+// readStdinLine reads one line from the shared stdin reader, trimming the
+// trailing newline. A final line without a newline (EOF) is returned as-is.
+func readStdinLine() (string, error) {
+	line, err := stdinReader.ReadString('\n')
+	if err != nil && line == "" {
+		return "", err
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+// promptPassword prints prompt on stderr and reads one line with echo disabled.
+func promptPassword(prompt string) (string, error) {
+	fmt.Fprint(os.Stderr, prompt)
+	fd := os.Stdin.Fd()
+
+	var oldState syscall.Termios
+	if _, _, errno := syscall.Syscall6(syscall.SYS_IOCTL, fd, uintptr(syscall.TCGETS), uintptr(unsafe.Pointer(&oldState)), 0, 0, 0); errno != 0 {
+		return "", fmt.Errorf("could not read terminal state: %v", errno)
+	}
+	newState := oldState
+	newState.Lflag &^= syscall.ECHO
+	if _, _, errno := syscall.Syscall6(syscall.SYS_IOCTL, fd, uintptr(syscall.TCSETS), uintptr(unsafe.Pointer(&newState)), 0, 0, 0); errno != 0 {
+		return "", fmt.Errorf("could not disable terminal echo: %v", errno)
+	}
+	defer func() {
+		syscall.Syscall6(syscall.SYS_IOCTL, fd, uintptr(syscall.TCSETS), uintptr(unsafe.Pointer(&oldState)), 0, 0, 0)
+		fmt.Fprintln(os.Stderr)
+	}()
+
+	line, err := readStdinLine()
+	if err != nil && line == "" {
+		return "", err
+	}
+	return line, nil
+}
+
 // ---------------------------------------------------------------------
 // Database opening / saving
 // ---------------------------------------------------------------------
+
+// blockedPath returns the sentinel file that marks the database as blocked.
+func blockedPath(dbFile string) string { return dbFile + ".blocked" }
+
+// requireUnblocked fails when the database is blocked. Commands that open the
+// database call it; unblock is the only command that bypasses it.
+func requireUnblocked(dbFile string) error {
+	if _, err := os.Stat(blockedPath(dbFile)); err == nil {
+		return fmt.Errorf("database is blocked: run 'kp unblock' to restore access")
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("could not check block state for %q: %w", dbFile, err)
+	}
+	return nil
+}
 
 // lockDB takes an exclusive advisory lock on a stable sidecar file next to
 // the database, so concurrent kp writers cannot interleave open->save cycles.
@@ -189,20 +428,42 @@ func lockDB(dbFile string) error {
 
 // openDBLocked serializes writers by taking the database lock before reading,
 // then opens the database. Use it for any command that calls saveDB.
-func openDBLocked(dbFile, keyFile string) (*gokeepasslib.Database, error) {
+func openDBLocked(dbFile string, auth authConfig) (*gokeepasslib.Database, error) {
 	if err := lockDB(dbFile); err != nil {
 		return nil, err
 	}
-	return openDB(dbFile, keyFile)
+	return openDB(dbFile, auth)
+}
+
+// buildCredentials constructs the credentials for the resolved auth method.
+func buildCredentials(auth authConfig) (*gokeepasslib.DBCredentials, error) {
+	switch auth.method {
+	case "keyfile":
+		credentials, err := gokeepasslib.NewKeyCredentials(auth.keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("could not read key file %q: %w", auth.keyFile, err)
+		}
+		return credentials, nil
+	case "password":
+		return gokeepasslib.NewPasswordCredentials(auth.password), nil
+	case "both":
+		credentials, err := gokeepasslib.NewPasswordAndKeyCredentials(auth.password, auth.keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("could not read key file %q: %w", auth.keyFile, err)
+		}
+		return credentials, nil
+	default:
+		return nil, fmt.Errorf("invalid auth method %q", auth.method)
+	}
 }
 
 // openDB reads the database without locking. Safe for readers because saveDB
 // swaps the file atomically via rename, so readers only ever see a complete
 // old or new database.
-func openDB(dbFile, keyFile string) (*gokeepasslib.Database, error) {
-	credentials, err := gokeepasslib.NewKeyCredentials(keyFile)
+func openDB(dbFile string, auth authConfig) (*gokeepasslib.Database, error) {
+	credentials, err := buildCredentials(auth)
 	if err != nil {
-		return nil, fmt.Errorf("could not read key file %q: %w", keyFile, err)
+		return nil, err
 	}
 
 	file, err := os.Open(dbFile)
@@ -384,12 +645,12 @@ func fieldValue(entry *gokeepasslib.Entry, key string) string {
 // Commands
 // ---------------------------------------------------------------------
 
-func cmdShowField(dbFile, keyFile string, args []string, field, cmd string) error {
+func cmdShowField(dbFile string, auth authConfig, args []string, field, cmd string) error {
 	args = takeNoClipboard(args)
 	if len(args) < 1 {
 		return fmt.Errorf("usage: kp %s <entry/path>", cmd)
 	}
-	db, err := openDB(dbFile, keyFile)
+	db, err := openDB(dbFile, auth)
 	if err != nil {
 		return err
 	}
@@ -417,11 +678,11 @@ func cmdShowField(dbFile, keyFile string, args []string, field, cmd string) erro
 	return output(value)
 }
 
-func cmdShow(dbFile, keyFile string, args []string) error {
+func cmdShow(dbFile string, auth authConfig, args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: kp show <entry/path>")
 	}
-	db, err := openDB(dbFile, keyFile)
+	db, err := openDB(dbFile, auth)
 	if err != nil {
 		return err
 	}
@@ -447,7 +708,7 @@ func cmdShow(dbFile, keyFile string, args []string) error {
 // cmdAttr lists all attributes (fields) of an entry, including
 // custom ones, or prints/copies the value of a specific one with -a <key>.
 // Equivalent to `keepassxc-cli attr <entry>` / `attr <entry> -a <key>`.
-func cmdAttr(dbFile, keyFile string, args []string) error {
+func cmdAttr(dbFile string, auth authConfig, args []string) error {
 	args = takeNoClipboard(args)
 	if len(args) < 1 {
 		return fmt.Errorf("usage: kp attr <entry/path> [-a <key>]")
@@ -469,7 +730,7 @@ func cmdAttr(dbFile, keyFile string, args []string) error {
 		}
 	}
 
-	db, err := openDB(dbFile, keyFile)
+	db, err := openDB(dbFile, auth)
 	if err != nil {
 		return err
 	}
@@ -514,7 +775,7 @@ func cmdAttr(dbFile, keyFile string, args []string) error {
 // If the attribute already exists, it is overwritten; otherwise, it is added as a
 // new custom field of the entry. With -p, the value is stored
 // protected (encrypted in memory/on disk), just like the password.
-func cmdSetAttr(dbFile, keyFile string, args []string) error {
+func cmdSetAttr(dbFile string, auth authConfig, args []string) error {
 	if len(args) < 2 {
 		return fmt.Errorf("usage: kp setattr <entry/path> <key> <value|-stdin> [-p]")
 	}
@@ -554,12 +815,10 @@ func cmdSetAttr(dbFile, keyFile string, args []string) error {
 	}
 
 	if fromStdin {
-		reader := bufio.NewReader(os.Stdin)
-		line, _ := reader.ReadString('\n')
-		value = strings.TrimRight(line, "\r\n")
+		value, _ = readStdinLine()
 	}
 
-	db, err := openDBLocked(dbFile, keyFile)
+	db, err := openDBLocked(dbFile, auth)
 	if err != nil {
 		return err
 	}
@@ -606,8 +865,8 @@ func cmdSetAttr(dbFile, keyFile string, args []string) error {
 	return nil
 }
 
-func cmdList(dbFile, keyFile string, args []string) error {
-	db, err := openDB(dbFile, keyFile)
+func cmdList(dbFile string, auth authConfig, args []string) error {
+	db, err := openDB(dbFile, auth)
 	if err != nil {
 		return err
 	}
@@ -669,12 +928,12 @@ func lessNameFold(a, b string) bool {
 // (groups + title, as shown by `kp ls`) contains <text>. The
 // comparison is case-insensitive. It displays the full path of
 // each match.
-func cmdFind(dbFile, keyFile string, args []string) error {
+func cmdFind(dbFile string, auth authConfig, args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: kp find <text>")
 	}
 
-	db, err := openDB(dbFile, keyFile)
+	db, err := openDB(dbFile, auth)
 	if err != nil {
 		return err
 	}
@@ -716,7 +975,7 @@ func collectMatchingPaths(group *gokeepasslib.Group, prefix, text string, out *[
 	}
 }
 
-func cmdAdd(dbFile, keyFile string, args []string) error {
+func cmdAdd(dbFile string, auth authConfig, args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: kp add <entry/path> -u <username> -p")
 	}
@@ -743,12 +1002,10 @@ func cmdAdd(dbFile, keyFile string, args []string) error {
 
 	var password string
 	if readPassword {
-		reader := bufio.NewReader(os.Stdin)
-		line, _ := reader.ReadString('\n')
-		password = strings.TrimRight(line, "\r\n")
+		password, _ = readStdinLine()
 	}
 
-	db, err := openDBLocked(dbFile, keyFile)
+	db, err := openDBLocked(dbFile, auth)
 	if err != nil {
 		return err
 	}
@@ -784,7 +1041,7 @@ func cmdAdd(dbFile, keyFile string, args []string) error {
 
 // cmdSet updates the password of an existing entry. It follows the same
 // pattern as cmdAdd: -p indicates that the new password is read from stdin.
-func cmdSet(dbFile, keyFile string, args []string) error {
+func cmdSet(dbFile string, auth authConfig, args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: kp set <entry/path> -p")
 	}
@@ -806,11 +1063,9 @@ func cmdSet(dbFile, keyFile string, args []string) error {
 		return fmt.Errorf("missing -p (the new password is read from stdin)")
 	}
 
-	reader := bufio.NewReader(os.Stdin)
-	line, _ := reader.ReadString('\n')
-	password := strings.TrimRight(line, "\r\n")
+	password, _ := readStdinLine()
 
-	db, err := openDBLocked(dbFile, keyFile)
+	db, err := openDBLocked(dbFile, auth)
 	if err != nil {
 		return err
 	}
@@ -879,13 +1134,13 @@ func findEntryParentRecursive(group *gokeepasslib.Group, title string) (*gokeepa
 }
 
 // cmdRm deletes an entry from the database and saves the changes.
-func cmdRm(dbFile, keyFile string, args []string) error {
+func cmdRm(dbFile string, auth authConfig, args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: kp rm <entry/path>")
 	}
 
 	path := args[0]
-	db, err := openDBLocked(dbFile, keyFile)
+	db, err := openDBLocked(dbFile, auth)
 	if err != nil {
 		return err
 	}
@@ -916,6 +1171,55 @@ func cmdRm(dbFile, keyFile string, args []string) error {
 	}
 
 	fmt.Printf("Entry deleted: %s\n", path)
+	return nil
+}
+
+// cmdBlock marks the database as blocked so kp refuses to open it until
+// cmdUnblock removes the sentinel. It verifies the configured credentials
+// first and never modifies the database file.
+func cmdBlock(dbFile string, auth authConfig, args []string) error {
+	if _, err := os.Stat(blockedPath(dbFile)); err == nil {
+		return fmt.Errorf("database is already blocked: run 'kp unblock' to restore access")
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("could not check block state for %q: %w", dbFile, err)
+	}
+
+	// Verify credentials with a lock-free open; the database is not modified.
+	if _, err := openDB(dbFile, auth); err != nil {
+		return err
+	}
+
+	sentinel := blockedPath(dbFile)
+	file, err := os.OpenFile(sentinel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return fmt.Errorf("could not create block file %q: %w", sentinel, err)
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	fmt.Printf("Database blocked: %s\n", dbFile)
+	return nil
+}
+
+// cmdUnblock removes the access block after verifying the configured
+// credentials. It never modifies the database file.
+func cmdUnblock(dbFile string, auth authConfig, args []string) error {
+	sentinel := blockedPath(dbFile)
+	if _, err := os.Stat(sentinel); os.IsNotExist(err) {
+		return fmt.Errorf("database is not blocked: %s", dbFile)
+	} else if err != nil {
+		return fmt.Errorf("could not check block state for %q: %w", dbFile, err)
+	}
+
+	// Verify credentials; openDB does not perform the blocked check.
+	if _, err := openDB(dbFile, auth); err != nil {
+		return err
+	}
+
+	if err := os.Remove(sentinel); err != nil {
+		return fmt.Errorf("could not remove block file %q: %w", sentinel, err)
+	}
+	fmt.Printf("Database unblocked: %s\n", dbFile)
 	return nil
 }
 
