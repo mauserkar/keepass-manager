@@ -7,8 +7,10 @@
 - Entire implementation is `src/kp.go` (package `main`). Subcommands are
   dispatched by a hardcoded `switch` in `run()`; add new ones there and in
   `printUsage()`.
-- No `Makefile`, no CI, no test files, no linter config. Do not assume
-  `make test` / `go test` suites exist.
+- The root `Makefile` provides `help`, `build`, `build-versioned`, `vet`,
+  `fmt`, `fmt-check`, `check`, `install`, `clean`, `dist`; CI lives in
+  `.github/workflows/`. There is still no test suite and no linter config, so
+  do not assume `make test` / `go test` suites exist.
 
 ## Build and verify
 
