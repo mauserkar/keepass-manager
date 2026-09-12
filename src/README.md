@@ -43,12 +43,12 @@ just like the original script (`--no-password -k "$KEEPASS_KEY_FILE"`).
 kp user <path/entry>                   # print (or copy) the username
 kp pass <path/entry>                   # print (or copy) the password
 kp show <path/entry>                   # show title, username, password, URL and notes
-kp ls [path]                           # list groups and entries (alphabetical order)
+kp ls   [path]                         # list groups and entries (alphabetical order)
 kp find <text>                         # search entries whose title or path contains the text
 kp attr <path/entry>                   # list all attributes
 kp attr <path/entry> -a <attribute>    # print (or copy) a specific attribute
-kp add <path/entry> -u <username> -p   # create an entry; the password is read from stdin
-kp rm <path/entry>                     # delete an entry
+kp add  <path/entry> -u <username> -p  # create an entry; the password is read from stdin
+kp rm   <path/entry>                   # delete an entry
 kp pass <path/entry> --no-clipboard    # print to stdout even if a graphical environment is present
 ```
 
