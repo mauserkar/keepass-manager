@@ -5,6 +5,35 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] - 2026-09-13
+
+### Removed
+
+- Removed the `kp block` and `kp unblock` commands. The manual access-block
+  mechanism (`.blocked` sentinel file + `requireUnblocked`) didn't provide
+  real protection beyond what the database credentials already do, so it was
+  dropped to simplify the command surface. Concurrency locking (`flock` on
+  `.lock`, used by `openDBLocked`) is unaffected and still works the same way.
+
+### Fixed
+
+- Fixed the `Makefile`: `DIST_DIR` used a relative path (`dist/$(VERSION)`)
+  that resolved inconsistently depending on the target, since most targets
+  do `cd src &&` before invoking `go build`. This caused `build`,
+  `build-versioned`, and `install` to write/read binaries under
+  `src/dist/...` instead of `dist/...` (at the same level as `src/`), while
+  `dist` worked around the issue manually with `../$(DIST_DIR)`.
+  - `DIST_DIR` is now defined as an absolute path using `$(CURDIR)`, so every
+    target consistently writes to `dist/<version>/` at the repo root,
+    regardless of which subdirectory `go build` runs from.
+  - `BIN` now points to `$(DIST_DIR)/kp` (it previously pointed to `src/kp`,
+    a path `build` never actually produced).
+  - `build` and `build-versioned` now create `$(DIST_DIR)` with `mkdir -p`
+    before compiling.
+  - `clean` simplified to `rm -rf dist`, removing the entire version tree
+    instead of just the current version.
+  - `dist` simplified since it no longer needs the `../` prefix workaround.
+  
 ## [1.1.2] - 2026-09-12
 
 ### Added

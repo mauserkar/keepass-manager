@@ -1,11 +1,9 @@
-# Makefile for the kp KeePass client (the Go module lives in src/).
-
 GO ?= go
 GOFMT ?= gofmt
 SRC_DIR := src
-BIN := $(SRC_DIR)/kp
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-DIST_DIR := dist/$(VERSION)
+VERSION ?= $(shell git describe --tags --always 2>/dev/null || echo dev)
+DIST_DIR := $(CURDIR)/dist/$(VERSION)
+BIN := $(DIST_DIR)/kp
 LDFLAGS := -X main.version=$(VERSION)
 
 .DEFAULT_GOAL := help
@@ -15,11 +13,13 @@ LDFLAGS := -X main.version=$(VERSION)
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*##"; printf "Usage: make <target>\n\nTargets:\n"} /^[a-zA-Z_-]+:.*?##/ {printf "  %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-build: ## Build src/kp
-	cd $(SRC_DIR) && $(GO) build -o kp .
+build: ## Build kp into dist/<version>/kp
+	@mkdir -p $(DIST_DIR)
+	cd $(SRC_DIR) && $(GO) build -o $(BIN) .
 
-build-versioned: ## Build src/kp with a version stamp (VERSION=x.y.z make build-versioned)
-	cd $(SRC_DIR) && $(GO) build -ldflags "$(LDFLAGS)" -o kp .
+build-versioned: ## Build kp into dist/<version>/kp with a version stamp (VERSION=x.y.z make build-versioned)
+	@mkdir -p $(DIST_DIR)
+	cd $(SRC_DIR) && $(GO) build -ldflags "$(LDFLAGS)" -o $(BIN) .
 
 vet: ## Run go vet from src/
 	cd $(SRC_DIR) && $(GO) vet ./...
@@ -37,20 +37,18 @@ fmt-check: ## Fail if any Go source is not gofmt-formatted (CI parity)
 
 check: fmt-check vet build ## Run local CI checks (fmt-check, vet, build)
 
-install: build ## Install src/kp to ~/go/bin/kp
+install: build ## Install dist/<version>/kp to ~/go/bin/kp
 	install -m755 $(BIN) $(HOME)/go/bin/kp
 
 clean: ## Remove built binaries and dist artifacts
-	rm -f $(BIN)
-	rm -rf $(DIST_DIR)
-	@rmdir dist 2>/dev/null || true
+	rm -rf dist
 
 dist: ## Cross-compile linux/darwin x amd64/arm64 into dist/<version>/
 	@mkdir -p $(DIST_DIR)
 	@for os in linux darwin; do \
 		for arch in amd64 arm64; do \
-			out="../$(DIST_DIR)/kp_$(VERSION)_$${os}_$${arch}"; \
-			echo "Building $(DIST_DIR)/kp_$(VERSION)_$${os}_$${arch}"; \
+			out="$(DIST_DIR)/kp_$(VERSION)_$${os}_$${arch}"; \
+			echo "Building $$out"; \
 			( cd $(SRC_DIR) && CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch \
 				$(GO) build -ldflags "$(LDFLAGS)" -o "$$out" . ) || exit 1; \
 		done; \

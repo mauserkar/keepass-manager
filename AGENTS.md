@@ -11,16 +11,18 @@
   `fmt`, `fmt-check`, `check`, `install`, `clean`, `dist`; CI lives in
   `.github/workflows/`. There is still no test suite and no linter config, so
   do not assume `make test` / `go test` suites exist.
+- All Makefile build/dist targets write to `dist/<version>/` at the **repo
+  root**, at the same level as `src/`, never under `src/dist/`. `DIST_DIR` is
+  an absolute path built from `$(CURDIR)`, so this holds regardless of which
+  subdirectory a recipe `cd`s into before invoking `go build`. `BIN` is
+  `$(DIST_DIR)/kp`; `install` copies that path to `~/go/bin/kp`. `clean` runs
+  `rm -rf dist`, wiping the entire versioned tree, not just the current
+  version.
 
 ## Build and verify
 
-Run from `src/`:
-
-```bash
-go build -o kp .      # build
-go vet ./...          # static check (currently clean)
-gofmt -l .            # formatting (currently clean)
-```
+Run from `src/` (or via `make build` / `make build-versioned` / `make dist`
+from the repo root, which build into `dist/<version>/`):
 
 - `go` is not always on `PATH` in this environment; it was found at
   `/usr/local/go/bin/go`.
@@ -43,6 +45,10 @@ gofmt -l .            # formatting (currently clean)
   a `<db>.lock` sidecar for the process lifetime; reads are lock-free because
   `saveDB` swaps the DB atomically via `<db>.tmp` + `os.Rename` while
   preserving the original file mode.
+- There is no manual access-block mechanism: `kp block`/`kp unblock` (and the
+  `.blocked` sentinel / `requireUnblocked` check) were removed. Do not
+  reintroduce them or reference them in docs/help text; the only locking in
+  the codebase is the concurrency `flock` above.
 - The package doc comment mentions auto-creating a `~/go/bin/kp` symlink and
   editing `PATH`; `run()` does not implement this. Ignore that comment.
 

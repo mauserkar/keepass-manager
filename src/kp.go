@@ -17,8 +17,6 @@
 //	kp add     <entry/path> -u <username> -p            (password read from stdin)
 //	kp set     <entry/path> -p                          (updates the password; read from stdin)
 //	kp rm      <entry/path>                             (deletes an entry)
-//	kp block                                            (blocks access to the database)
-//	kp unblock                                          (restores access to the database)
 //	kp version                                          (prints the version; also --version/-v)
 //
 // Authentication is resolved once per invocation and used by every command.
@@ -200,16 +198,6 @@ func run() error {
 		keyFile = filepath.Join(home, ".ssh", "secrets.key")
 	}
 
-	// Refuse access while the database is blocked. unblock bypasses this;
-	// block does its own check to report the "already blocked" case.
-	switch cmd {
-	case "user", "pass", "show", "ls", "list", "find", "search",
-		"add", "set", "rm", "del", "delete", "attr", "attrs", "setattr":
-		if err := requireUnblocked(dbFile); err != nil {
-			return err
-		}
-	}
-
 	// Entry-data stdin commands cannot also read the master password from the
 	// same piped stream. A TTY can serve both (prompt, then entry read).
 	needsEntryStdin := false
@@ -272,10 +260,6 @@ func run() error {
 		return cmdAttr(dbFile, auth, rest)
 	case "setattr":
 		return cmdSetAttr(dbFile, auth, rest)
-	case "block":
-		return cmdBlock(dbFile, auth, rest)
-	case "unblock":
-		return cmdUnblock(dbFile, auth, rest)
 	case "version", "-v", "--version":
 		fmt.Println(version)
 		return nil
@@ -313,8 +297,6 @@ func printUsage() {
 	fmt.Println("  kp add <entry/path> -u <username> -p                        (password from stdin)")
 	fmt.Println("  kp set <entry/path> -p                                      (updates the password; read from stdin)")
 	fmt.Println("  kp rm <entry/path>                                          (deletes an entry)")
-	fmt.Println("  kp block                                                    (blocks access to the database)")
-	fmt.Println("  kp unblock                                                  (restores access to the database)")
 	fmt.Println("  kp version                                                  (prints the version; also --version/-v)")
 	fmt.Println("  kp help                                                     (prints this help; also -h/--help)")
 	fmt.Println("  --auth-method <password|keyfile|both>                       (also --auth-method=<value>; KEEPASS_AUTH_METHOD wins; default keyfile)")
@@ -391,20 +373,6 @@ func promptPassword(prompt string) (string, error) {
 // ---------------------------------------------------------------------
 // Database opening / saving
 // ---------------------------------------------------------------------
-
-// blockedPath returns the sentinel file that marks the database as blocked.
-func blockedPath(dbFile string) string { return dbFile + ".blocked" }
-
-// requireUnblocked fails when the database is blocked. Commands that open the
-// database call it; unblock is the only command that bypasses it.
-func requireUnblocked(dbFile string) error {
-	if _, err := os.Stat(blockedPath(dbFile)); err == nil {
-		return fmt.Errorf("database is blocked: run 'kp unblock' to restore access")
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("could not check block state for %q: %w", dbFile, err)
-	}
-	return nil
-}
 
 // lockDB takes an exclusive advisory lock on a stable sidecar file next to
 // the database, so concurrent kp writers cannot interleave open->save cycles.
@@ -1172,55 +1140,6 @@ func cmdRm(dbFile string, auth authConfig, args []string) error {
 	}
 
 	fmt.Printf("Entry deleted: %s\n", path)
-	return nil
-}
-
-// cmdBlock marks the database as blocked so kp refuses to open it until
-// cmdUnblock removes the sentinel. It verifies the configured credentials
-// first and never modifies the database file.
-func cmdBlock(dbFile string, auth authConfig, args []string) error {
-	if _, err := os.Stat(blockedPath(dbFile)); err == nil {
-		return fmt.Errorf("database is already blocked: run 'kp unblock' to restore access")
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("could not check block state for %q: %w", dbFile, err)
-	}
-
-	// Verify credentials with a lock-free open; the database is not modified.
-	if _, err := openDB(dbFile, auth); err != nil {
-		return err
-	}
-
-	sentinel := blockedPath(dbFile)
-	file, err := os.OpenFile(sentinel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return fmt.Errorf("could not create block file %q: %w", sentinel, err)
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	fmt.Printf("Database blocked: %s\n", dbFile)
-	return nil
-}
-
-// cmdUnblock removes the access block after verifying the configured
-// credentials. It never modifies the database file.
-func cmdUnblock(dbFile string, auth authConfig, args []string) error {
-	sentinel := blockedPath(dbFile)
-	if _, err := os.Stat(sentinel); os.IsNotExist(err) {
-		return fmt.Errorf("database is not blocked: %s", dbFile)
-	} else if err != nil {
-		return fmt.Errorf("could not check block state for %q: %w", dbFile, err)
-	}
-
-	// Verify credentials; openDB does not perform the blocked check.
-	if _, err := openDB(dbFile, auth); err != nil {
-		return err
-	}
-
-	if err := os.Remove(sentinel); err != nil {
-		return fmt.Errorf("could not remove block file %q: %w", sentinel, err)
-	}
-	fmt.Printf("Database unblocked: %s\n", dbFile)
 	return nil
 }
 
