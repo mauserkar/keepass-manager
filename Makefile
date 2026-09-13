@@ -8,16 +8,12 @@ LDFLAGS := -X main.version=$(VERSION)
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build build-versioned vet fmt fmt-check check install clean dist
+.PHONY: help build vet fmt fmt-check check install clean dist
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*##"; printf "Usage: make <target>\n\nTargets:\n"} /^[a-zA-Z_-]+:.*?##/ {printf "  %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 build: ## Build kp into dist/<version>/kp
-	@mkdir -p $(DIST_DIR)
-	cd $(SRC_DIR) && $(GO) build -o $(BIN) .
-
-build-versioned: ## Build kp into dist/<version>/kp with a version stamp (VERSION=x.y.z make build-versioned)
 	@mkdir -p $(DIST_DIR)
 	cd $(SRC_DIR) && $(GO) build -ldflags "$(LDFLAGS)" -o $(BIN) .
 
