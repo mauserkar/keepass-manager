@@ -1,7 +1,7 @@
 GO ?= go
 GOFMT ?= gofmt
 SRC_DIR := src
-VERSION ?= $(shell git describe --tags --always 2>/dev/null || echo dev)
+VERSION ?= $(shell cat $(CURDIR)/VERSION 2>/dev/null || git describe --tags --abbrev=0 2>/dev/null || echo dev)
 DIST_DIR := $(CURDIR)/dist/$(VERSION)
 BIN := $(DIST_DIR)/kp
 LDFLAGS := -X main.version=$(VERSION)

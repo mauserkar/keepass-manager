@@ -12,7 +12,7 @@
 //	kp attr    <entry/path>                             (lists all attributes)
 //	kp attr    <entry/path> -a <key>                    (prints/copies an attribute)
 //	kp setattr <entry/path> <key> <value>               (creates or updates an attribute)
-//	kp setattr <entry/path> <key> -stdin                (value read from stdin)
+//	kp setattr <entry/path> <key> -stdin                (value read from all of stdin; multiline preserved)
 //	kp setattr <entry/path> <key> <value> -p            (also protected)
 //	kp add     <entry/path> -u <username> -p            (password read from stdin)
 //	kp set     <entry/path> -p                          (updates the password; read from stdin)
@@ -38,7 +38,9 @@
 // password must be supplied through KEEPASS_MASTER_PASSWORD.
 //
 // For setattr, -stdin and -p are recognized in any order; the value is the
-// first token that is not a flag.
+// first token that is not a flag. With -stdin, the whole of standard input is
+// read until EOF and stored, preserving internal newlines; at most one
+// trailing line ending is removed. On a terminal, end the input with Ctrl-D.
 //
 // For user, pass, and attr -a, the value is copied to the clipboard if a graphical
 // environment is available; add --no-clipboard (in any position) to force it to
@@ -69,6 +71,7 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -292,7 +295,7 @@ func printUsage() {
 	fmt.Println("  kp attr <entry/path>                                        (lists all attributes; protected ones marked \" (protected)\")")
 	fmt.Println("  kp attr <entry/path> -a <key>                               (prints/copies an attribute)")
 	fmt.Println("  kp setattr <entry/path> <key> <value>                       (creates or updates an attribute)")
-	fmt.Println("  kp setattr <entry/path> <key> -stdin                        (value read from stdin)")
+	fmt.Println("  kp setattr <entry/path> <key> -stdin                        (value read from all of stdin; multiline preserved; end with Ctrl-D)")
 	fmt.Println("  kp setattr <entry/path> <key> <value> -p                    (also protected)")
 	fmt.Println("  kp add <entry/path> -u <username> -p                        (password from stdin)")
 	fmt.Println("  kp set <entry/path> -p                                      (updates the password; read from stdin)")
@@ -342,6 +345,24 @@ func readStdinLine() (string, error) {
 		return "", err
 	}
 	return strings.TrimRight(line, "\r\n"), nil
+}
+
+// readStdinAll reads the shared stdin reader until EOF and returns the whole
+// content, preserving internal newlines. At most one trailing line ending is
+// removed (a single LF, or a single CRLF), so a value such as wrapped base64
+// keeps every line while the usual final newline from a pipe or heredoc is
+// not stored.
+func readStdinAll() (string, error) {
+	data, err := io.ReadAll(stdinReader)
+	if err != nil {
+		return "", err
+	}
+	value := string(data)
+	if strings.HasSuffix(value, "\n") {
+		value = strings.TrimSuffix(value, "\n")
+		value = strings.TrimSuffix(value, "\r")
+	}
+	return value, nil
 }
 
 // promptPassword prints prompt on stderr and reads one line with echo disabled.
@@ -739,7 +760,7 @@ func cmdAttr(dbFile string, auth authConfig, args []string) error {
 // Usage:
 //
 //	kp setattr <entry/path> <key> <value> [-p]
-//	kp setattr <entry/path> <key> -stdin  [-p]    (value read from stdin)
+//	kp setattr <entry/path> <key> -stdin  [-p]    (value read from all of stdin; multiline preserved)
 //
 // If the attribute already exists, it is overwritten; otherwise, it is added as a
 // new custom field of the entry. With -p, the value is stored
@@ -784,7 +805,11 @@ func cmdSetAttr(dbFile string, auth authConfig, args []string) error {
 	}
 
 	if fromStdin {
-		value, _ = readStdinLine()
+		v, err := readStdinAll()
+		if err != nil {
+			return fmt.Errorf("could not read value from stdin: %w", err)
+		}
+		value = v
 	}
 
 	db, err := openDBLocked(dbFile, auth)

@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.5] - 2026-10-19
+
+### Fixed
+
+- `kp setattr ... -stdin` now reads all of standard input instead of only the
+  first line, so long and multiline values such as wrapped base64 output are
+  stored completely. Internal newlines are preserved and at most one trailing
+  `LF`/`CRLF` is removed; stdin read failures abort without modifying the
+  database. `add -p`/`set -p` password input remains single-line.
+
+### Changed
+
+- `make build` and `make dist` now take the version from the repository-root
+  `VERSION` file when present, falling back to the latest git tag and then
+  `dev`. `VERSION=<value>` still overrides it on the command line.
+
 ## [1.1.4] - 2026-09-13
 
 ### Removed

@@ -70,7 +70,7 @@ kp ls   [path]                         # list groups and entries (alphabetical o
 kp find <text>                         # search entries whose title or path contains the text
 kp attr <path/entry>                   # list all attributes
 kp attr <path/entry> -a <attribute>    # print (or copy) a specific attribute
-kp setattr <path/entry> <key> <value>  # create or update an attribute (-stdin, -p)
+kp setattr <path/entry> <key> <value>  # create/update an attribute (-stdin reads all of stdin, -p protects)
 kp add  <path/entry> -u <username> -p  # create an entry; the password is read from stdin
 kp set  <path/entry> -p                # update the password; read from stdin
 kp rm   <path/entry>                   # delete an entry
@@ -107,7 +107,12 @@ same stream is used for entry data. Supply the master password through
 the entry value.
 
 For `setattr`, `-stdin` and `-p` are recognized in any order; the value is the
-first token that is not a flag.
+first token that is not a flag. With `-stdin`, `kp` reads all of standard input
+until EOF and stores the complete content, preserving internal newlines (for
+example base64 output wrapped at 76 columns). At most one trailing `LF` or
+`CRLF` is removed. Interactive input must be terminated with `Ctrl-D`. Use
+`-stdin` for long values: command-line arguments are limited by the operating
+system's argument-size limit.
 
 With `kp attr` and no `-a`, all attribute names are listed; protected fields
 (such as the password) are marked with ` (protected)`.
@@ -156,6 +161,12 @@ Get a custom attribute:
 
 ```bash
 kp attr work/gmail -a api_key
+```
+
+Store a long multiline attribute, for example wrapped base64 output:
+
+```bash
+base64 secret.bin | kp setattr work/gmail blob -stdin
 ```
 
 Create a new entry:
