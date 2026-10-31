@@ -285,27 +285,59 @@ func containsArg(args []string, want string) bool {
 	return false
 }
 
+const usageText = `kp - KeePass command-line client
+
+Usage:
+  kp <command> [arguments] [options]
+
+Commands:
+  Read
+    user <entry>                        Print/copy the username
+    pass <entry>                        Print/copy the password
+    show <entry>                        Show all entry details
+    ls [path]                           List entries and groups
+    find <text>                         Search entries whose title or path contains <text>
+    attr <entry>                        List all attributes (protected ones are marked "(protected)")
+    attr <entry> -a <key>               Print/copy a single attribute
+
+  Write
+    add <entry> -u <username> -p        Create an entry (password read from stdin)
+    set <entry> -p                      Update the password (read from stdin)
+    setattr <entry> <key> <value>       Create or update an attribute
+    setattr <entry> <key> -stdin        Read the value from stdin (multiline supported; end with Ctrl-D)
+    setattr <entry> <key> <value> -p    Same as above, but mark the attribute as protected
+    rm <entry>                          Delete an entry
+
+  Other
+    version                             Print the version (also --version, -v)
+    help                                Print this help (also --help, -h)
+
+Options:
+  --no-clipboard                        Print to stdout instead of copying (applies to user, pass and attr -a)
+  --auth-method <method>                Authentication method: password | keyfile | both (default: keyfile)
+  --key-file <path>                     Path to the key file (default: $HOME/.ssh/secrets.key)
+  --master-password                     Read the master password from stdin, or prompt for it
+
+Environment variables:
+  KEEPASS_DB_FILE                       Path to the database file (default: $HOME/drive/secrets.kdbx)
+  KEEPASS_AUTH_METHOD                   Same as --auth-method
+  KEEPASS_KEY_FILE                      Same as --key-file
+  KEEPASS_MASTER_PASSWORD               Master password
+
+Notes:
+  <entry> is the entry path inside the database, e.g. "Internet/GitHub".
+  Within write commands, -p means "password from stdin" (or "protected" for setattr).
+
+Examples:
+  kp ls Internet
+  kp pass Internet/GitHub --no-clipboard
+  kp add Internet/GitHub -u myuser -p
+  kp setattr Internet/GitHub token ghp_xxx -p
+  echo "secret" | kp set Internet/GitHub -p
+`
+
 func printUsage() {
-	fmt.Println("Usage; --no-clipboard applies to user, pass and attr -a; env vars: KEEPASS_DB_FILE, KEEPASS_AUTH_METHOD, KEEPASS_KEY_FILE, KEEPASS_MASTER_PASSWORD")
-	fmt.Println("  kp user <entry/path>")
-	fmt.Println("  kp pass <entry/path>")
-	fmt.Println("  kp show <entry/path>")
-	fmt.Println("  kp ls [path]")
-	fmt.Println("  kp find <text>                                              (searches entries whose title or path contains the text)")
-	fmt.Println("  kp attr <entry/path>                                        (lists all attributes; protected ones marked \" (protected)\")")
-	fmt.Println("  kp attr <entry/path> -a <key>                               (prints/copies an attribute)")
-	fmt.Println("  kp setattr <entry/path> <key> <value>                       (creates or updates an attribute)")
-	fmt.Println("  kp setattr <entry/path> <key> -stdin                        (value read from all of stdin; multiline preserved; end with Ctrl-D)")
-	fmt.Println("  kp setattr <entry/path> <key> <value> -p                    (also protected)")
-	fmt.Println("  kp add <entry/path> -u <username> -p                        (password from stdin)")
-	fmt.Println("  kp set <entry/path> -p                                      (updates the password; read from stdin)")
-	fmt.Println("  kp rm <entry/path>                                          (deletes an entry)")
-	fmt.Println("  kp version                                                  (prints the version; also --version/-v)")
-	fmt.Println("  kp help                                                     (prints this help; also -h/--help)")
-	fmt.Println("  --auth-method <password|keyfile|both>                       (also --auth-method=<value>; KEEPASS_AUTH_METHOD wins; default keyfile)")
-	fmt.Println("  --key-file <path>                                           (also --key-file=<path>; KEEPASS_KEY_FILE wins; default $HOME/.ssh/secrets.key)")
-	fmt.Println("  --master-password                                           (KEEPASS_MASTER_PASSWORD wins; reads stdin or prompts)")
-	fmt.Println()
+	fmt.Print(usageText)
 }
 
 func envOr(key, def string) string {
