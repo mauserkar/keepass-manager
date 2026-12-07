@@ -12,8 +12,10 @@
 //	kp attr    <entry/path>                             (lists all attributes)
 //	kp attr    <entry/path> -a <key>                    (prints/copies an attribute)
 //	kp setattr <entry/path> <key> <value>               (creates or updates an attribute)
-//	kp setattr <entry/path> <key> -stdin                (value read from all of stdin; multiline preserved)
+//	kp setattr <entry/path> <key> -file <path>          (file content stored base64-encoded, single line)
 //	kp setattr <entry/path> <key> <value> -p            (also protected)
+//	kp user|pass <entry/path> --decode                  (value decoded from base64)
+//	kp attr <entry/path> -a <key> --decode              (attribute decoded from base64)
 //	kp add     <entry/path> -u <username> -p            (password read from stdin)
 //	kp set     <entry/path> -p                          (updates the password; read from stdin)
 //	kp rm      <entry/path>                             (deletes an entry)
@@ -33,19 +35,21 @@
 // via ps or shell history: only the bare form or "--master-password -" is
 // valid. It reads one line from stdin when stdin is not a TTY, or prompts
 // without echo on a TTY. It is never printed or logged. Commands that read
-// entry data from stdin (add -p, set -p, setattr -stdin) cannot also read the
-// master password from piped stdin: that combination fails and the master
-// password must be supplied through KEEPASS_MASTER_PASSWORD.
+// entry data from stdin (add -p, set -p) cannot also read the master password
+// from piped stdin: that combination fails and the master password must be
+// supplied through KEEPASS_MASTER_PASSWORD.
 //
-// For setattr, -stdin and -p are recognized in any order; the value is the
-// first token that is not a flag. With -stdin, the whole of standard input is
-// read until EOF and stored, preserving internal newlines; at most one
-// trailing line ending is removed. On a terminal, end the input with Ctrl-D.
+// For setattr, -file/--file and -p are recognized in any order; the value is
+// the first token that is not a flag. With -file/--file the named file is read
+// and its content is stored base64-encoded on a single line, with no
+// whitespace, equivalent to `base64 -w 0 <file>`.
 //
 // For user, pass, and attr -a, the value is copied to the clipboard if a graphical
 // environment is available; add --no-clipboard (in any position) to force it to
 // be printed to stdout instead. Only those commands recognize --no-clipboard;
-// elsewhere it is treated as a normal argument.
+// elsewhere it is treated as a normal argument. Adding --decode decodes the
+// stored value from base64 before printing or copying it, so a value written
+// with setattr -file round-trips to the original file bytes.
 //
 // "entry/path" supports nested groups separated by "/", e.g.:
 //
@@ -70,14 +74,15 @@ package main
 
 import (
 	"bufio"
+	"encoding/base64"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
+	"unicode"
 
 	"github.com/tobischo/gokeepasslib/v3"
 	w "github.com/tobischo/gokeepasslib/v3/wrappers"
@@ -91,6 +96,10 @@ var version = "dev"
 // noClipboard prevents clipboard copying and makes user/pass/attr -a
 // print to stdout, even when a graphical environment is available.
 var noClipboard bool
+
+// decodeValue makes user/pass/attr -a decode the stored value from base64
+// before printing or copying it.
+var decodeValue bool
 
 // dbLockFile holds the exclusive lock on the database for the process
 // lifetime. It is kept at package level so it stays reachable and Go's
@@ -207,8 +216,6 @@ func run() error {
 	switch cmd {
 	case "add", "set":
 		needsEntryStdin = containsArg(rest, "-p")
-	case "setattr":
-		needsEntryStdin = containsArg(rest, "-stdin")
 	}
 
 	auth := authConfig{method: method, keyFile: keyFile}
@@ -304,7 +311,7 @@ Commands:
     add <entry> -u <username> -p        Create an entry (password read from stdin)
     set <entry> -p                      Update the password (read from stdin)
     setattr <entry> <key> <value>       Create or update an attribute
-    setattr <entry> <key> -stdin        Read the value from stdin (multiline supported; end with Ctrl-D)
+    setattr <entry> <key> -file <path>  Store the file content base64-encoded (single line)
     setattr <entry> <key> <value> -p    Same as above, but mark the attribute as protected
     rm <entry>                          Delete an entry
 
@@ -314,6 +321,7 @@ Commands:
 
 Options:
   --no-clipboard                        Print to stdout instead of copying (applies to user, pass and attr -a)
+  --decode                              Decode the stored value from base64 (applies to user, pass and attr -a)
   --auth-method <method>                Authentication method: password | keyfile | both (default: keyfile)
   --key-file <path>                     Path to the key file (default: $HOME/.ssh/secrets.key)
   --master-password                     Read the master password from stdin, or prompt for it
@@ -327,6 +335,8 @@ Environment variables:
 Notes:
   <entry> is the entry path inside the database, e.g. "Internet/GitHub".
   Within write commands, -p means "password from stdin" (or "protected" for setattr).
+  -file/--file stores the file content as single-line base64 (like base64 -w 0);
+  --decode on user/pass/attr -a returns the decoded original bytes.
 
 Examples:
   kp ls Internet
@@ -334,6 +344,8 @@ Examples:
   kp add Internet/GitHub -u myuser -p
   kp setattr Internet/GitHub token ghp_xxx -p
   echo "secret" | kp set Internet/GitHub -p
+  kp setattr Internet/GitHub ssh_key -file ~/.ssh/id_ed25519
+  kp attr Internet/GitHub -a ssh_key --decode --no-clipboard
 `
 
 func printUsage() {
@@ -362,6 +374,20 @@ func takeNoClipboard(args []string) []string {
 	return clean
 }
 
+// takeDecode removes --decode from args (in any position) and sets
+// decodeValue. Only the commands that print or copy a single value call it.
+func takeDecode(args []string) []string {
+	clean := make([]string, 0, len(args))
+	for _, a := range args {
+		if a == "--decode" {
+			decodeValue = true
+			continue
+		}
+		clean = append(clean, a)
+	}
+	return clean
+}
+
 // isTerminal reports whether standard input is a terminal. The ioctl request
 // itself is platform-specific and lives in the build-tagged termios files.
 func isTerminal() bool {
@@ -379,22 +405,38 @@ func readStdinLine() (string, error) {
 	return strings.TrimRight(line, "\r\n"), nil
 }
 
-// readStdinAll reads the shared stdin reader until EOF and returns the whole
-// content, preserving internal newlines. At most one trailing line ending is
-// removed (a single LF, or a single CRLF), so a value such as wrapped base64
-// keeps every line while the usual final newline from a pipe or heredoc is
-// not stored.
-func readStdinAll() (string, error) {
-	data, err := io.ReadAll(stdinReader)
+// readFileBase64 reads the named file and returns its content encoded as
+// standard base64 on a single line, with no added whitespace or line breaks
+// (equivalent to `base64 -w 0 <file>`).
+func readFileBase64(path string) (string, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("could not read file %q: %w", path, err)
 	}
-	value := string(data)
-	if strings.HasSuffix(value, "\n") {
-		value = strings.TrimSuffix(value, "\n")
-		value = strings.TrimSuffix(value, "\r")
+	return base64.StdEncoding.EncodeToString(data), nil
+}
+
+// decodeBase64 decodes a base64 value, ignoring any whitespace so wrapped
+// output (for example `base64` at the default 76 columns) is accepted. Both
+// padded and unpadded standard encodings are supported; decoding is strict, so
+// non-canonical trailing bits are rejected.
+func decodeBase64(value string) ([]byte, error) {
+	compact := strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, value)
+	if compact == "" {
+		return []byte{}, nil
 	}
-	return value, nil
+	if data, err := base64.StdEncoding.Strict().DecodeString(compact); err == nil {
+		return data, nil
+	}
+	if data, err := base64.RawStdEncoding.Strict().DecodeString(compact); err == nil {
+		return data, nil
+	}
+	return nil, fmt.Errorf("value is not valid base64")
 }
 
 // promptPassword prints prompt on stderr and reads one line with echo disabled.
@@ -668,9 +710,9 @@ func fieldValue(entry *gokeepasslib.Entry, key string) string {
 // ---------------------------------------------------------------------
 
 func cmdShowField(dbFile string, auth authConfig, args []string, field, cmd string) error {
-	args = takeNoClipboard(args)
+	args = takeDecode(takeNoClipboard(args))
 	if len(args) < 1 {
-		return fmt.Errorf("usage: kp %s <entry/path>", cmd)
+		return fmt.Errorf("usage: kp %s <entry/path> [--decode]", cmd)
 	}
 	db, err := openDB(dbFile, auth)
 	if err != nil {
@@ -697,6 +739,9 @@ func cmdShowField(dbFile string, auth authConfig, args []string, field, cmd stri
 		value = fieldValue(entry, field)
 	}
 
+	if decodeValue {
+		return outputDecoded(value)
+	}
 	return output(value)
 }
 
@@ -731,9 +776,9 @@ func cmdShow(dbFile string, auth authConfig, args []string) error {
 // custom ones, or prints/copies the value of a specific one with -a <key>.
 // Equivalent to `keepassxc-cli attr <entry>` / `attr <entry> -a <key>`.
 func cmdAttr(dbFile string, auth authConfig, args []string) error {
-	args = takeNoClipboard(args)
+	args = takeDecode(takeNoClipboard(args))
 	if len(args) < 1 {
-		return fmt.Errorf("usage: kp attr <entry/path> [-a <key>]")
+		return fmt.Errorf("usage: kp attr <entry/path> [-a <key>] [--decode]")
 	}
 
 	path := args[0]
@@ -750,6 +795,10 @@ func cmdAttr(dbFile string, auth authConfig, args []string) error {
 		default:
 			return fmt.Errorf("unknown option: %s", rest[i])
 		}
+	}
+
+	if decodeValue && attrName == "" {
+		return fmt.Errorf("--decode requires -a <key>")
 	}
 
 	db, err := openDB(dbFile, auth)
@@ -772,6 +821,9 @@ func cmdAttr(dbFile string, auth authConfig, args []string) error {
 		if v == nil {
 			return fmt.Errorf("attribute not found: %s", attrName)
 		}
+		if decodeValue {
+			return outputDecoded(v.Value.Content)
+		}
 		return output(v.Value.Content)
 	}
 
@@ -787,19 +839,35 @@ func cmdAttr(dbFile string, auth authConfig, args []string) error {
 	return nil
 }
 
+// isSetAttrFlag reports whether arg is a flag recognized by cmdSetAttr. It is
+// used so -file does not silently consume a following flag as its path.
+func isSetAttrFlag(arg string) bool {
+	switch arg {
+	case "-p", "-file", "--file", "-stdin":
+		return true
+	}
+	return strings.HasPrefix(arg, "-file=") || strings.HasPrefix(arg, "--file=")
+}
+
 // cmdSetAttr creates or updates an attribute (field) of an entry.
 //
 // Usage:
 //
 //	kp setattr <entry/path> <key> <value> [-p]
-//	kp setattr <entry/path> <key> -stdin  [-p]    (value read from all of stdin; multiline preserved)
+//	kp setattr <entry/path> <key> -file <path> [-p]   (file content stored base64-encoded)
+//	kp setattr <entry/path> <key> --file <path> [-p]  (same as -file)
+//
+// With -file/--file the named file is read and its content is stored as
+// single-line standard base64 with no whitespace, equivalent to calling
+// `base64 -w 0` on the file first. Use --decode on the read commands to get
+// the original bytes back.
 //
 // If the attribute already exists, it is overwritten; otherwise, it is added as a
 // new custom field of the entry. With -p, the value is stored
 // protected (encrypted in memory/on disk), just like the password.
 func cmdSetAttr(dbFile string, auth authConfig, args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("usage: kp setattr <entry/path> <key> <value|-stdin> [-p]")
+		return fmt.Errorf("usage: kp setattr <entry/path> <key> <value|-file <path>> [-p]")
 	}
 
 	path := args[0]
@@ -811,37 +879,67 @@ func cmdSetAttr(dbFile string, auth authConfig, args []string) error {
 	}
 
 	var value string
-	fromStdin := false
+	filePath := ""
+	fromFile := false
 	protected := false
 	haveValue := false
 
-	for _, opt := range rest {
+	for i := 0; i < len(rest); i++ {
+		opt := rest[i]
 		switch {
-		case opt == "-stdin":
-			fromStdin = true
 		case opt == "-p":
 			protected = true
-		case !haveValue:
+		case opt == "-stdin":
+			return fmt.Errorf("-stdin was removed; use -file <path>")
+		case opt == "-file" || opt == "--file":
+			if fromFile {
+				return fmt.Errorf("duplicate %s option", opt)
+			}
+			if i+1 >= len(rest) || isSetAttrFlag(rest[i+1]) {
+				return fmt.Errorf("missing value for %s", opt)
+			}
+			filePath = rest[i+1]
+			fromFile = true
+			i++
+		case strings.HasPrefix(opt, "-file="):
+			if fromFile {
+				return fmt.Errorf("duplicate -file option")
+			}
+			filePath = strings.TrimPrefix(opt, "-file=")
+			fromFile = true
+		case strings.HasPrefix(opt, "--file="):
+			if fromFile {
+				return fmt.Errorf("duplicate --file option")
+			}
+			filePath = strings.TrimPrefix(opt, "--file=")
+			fromFile = true
+		case !haveValue && !fromFile:
 			value = opt
 			haveValue = true
 		default:
-			return fmt.Errorf("unknown option: %s", opt)
+			if fromFile {
+				return fmt.Errorf("cannot use -file together with a value")
+			}
+			return fmt.Errorf("unexpected argument")
 		}
 	}
 
-	if fromStdin && haveValue {
-		return fmt.Errorf("cannot use -stdin together with a value")
+	if fromFile && haveValue {
+		return fmt.Errorf("cannot use -file together with a value")
 	}
-	if !haveValue && !fromStdin {
-		return fmt.Errorf("missing value: use <value> or -stdin")
+	if fromFile && filePath == "" {
+		return fmt.Errorf("file path cannot be empty")
+	}
+	if !haveValue && !fromFile {
+		return fmt.Errorf("missing value: use <value> or -file <path>")
 	}
 
-	if fromStdin {
-		v, err := readStdinAll()
+	if fromFile {
+		encoded, err := readFileBase64(filePath)
 		if err != nil {
-			return fmt.Errorf("could not read value from stdin: %w", err)
+			return err
 		}
-		value = v
+		value = encoded
 	}
 
 	db, err := openDBLocked(dbFile, auth)
@@ -1224,7 +1322,25 @@ func output(value string) error {
 		fmt.Println(value)
 		return nil
 	}
+	return copyToClipboard(value)
+}
 
+// outputDecoded decodes a base64 value and writes the original bytes: raw to
+// stdout (no added newline, so binary content round-trips), or to the
+// clipboard when one is available.
+func outputDecoded(encoded string) error {
+	data, err := decodeBase64(encoded)
+	if err != nil {
+		return err
+	}
+	if noClipboard || !hasDisplay() {
+		_, err := os.Stdout.Write(data)
+		return err
+	}
+	return copyToClipboard(string(data))
+}
+
+func copyToClipboard(value string) error {
 	tools := []struct {
 		name string
 		args []string

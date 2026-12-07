@@ -5,6 +5,27 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-07
+
+Release version strings no longer carry a leading `v` (VERSION file, dist
+paths, and `kp version`).
+
+### Added
+
+- `kp setattr ... -file <path>` / `--file <path>` reads the named file and
+  stores its content as single-line standard base64 with no whitespace
+  (equivalent to `base64 -w 0`). Both `-file=<path>` and `--file=<path>` are
+  accepted.
+- `--decode` on `user`, `pass`, and `attr -a <key>` decodes the stored value
+  from base64 before printing or copying it. Decoded bytes are written without
+  an added newline, so files stored with `-file` round-trip byte-for-byte.
+
+### Removed
+
+- **BREAKING**: `kp setattr ... -stdin` was removed in favor of `-file`/
+  `--file`. Scripts that piped values must write them to a temporary file or
+  use `-file` instead.
+
 ## [1.1.6] - 2026-10-31
 
 ### Fixed

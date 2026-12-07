@@ -70,7 +70,8 @@ kp ls   [path]                         # list groups and entries (alphabetical o
 kp find <text>                         # search entries whose title or path contains the text
 kp attr <path/entry>                   # list all attributes
 kp attr <path/entry> -a <attribute>    # print (or copy) a specific attribute
-kp setattr <path/entry> <key> <value>  # create/update an attribute (-stdin reads all of stdin, -p protects)
+kp setattr <path/entry> <key> <value>  # create/update an attribute (-file stores base64, -p protects)
+kp setattr <path/entry> <key> -file <path>  # read the file and store it single-line base64
 kp add  <path/entry> -u <username> -p  # create an entry; the password is read from stdin
 kp set  <path/entry> -p                # update the password; read from stdin
 kp rm   <path/entry>                   # delete an entry
@@ -78,6 +79,7 @@ kp block                               # block access to the database (cooperati
 kp unblock                             # restore access to the database
 kp version                             # print the version (also --version / -v)
 kp pass <path/entry> --no-clipboard    # print to stdout even if a graphical environment is present
+kp attr <path/entry> -a <key> --decode # decode a base64 value before printing/copying
 ```
 
 `--no-clipboard` (accepted at any position on the command line) forces `user`,
@@ -86,6 +88,14 @@ it to the clipboard. Only those commands recognize it: other commands do not
 (`add`/`set` fail with `unknown option`; `show`/`ls`/`find`/`rm`/`block`/
 `unblock` silently ignore extra trailing arguments; `setattr` treats unknown
 tokens as a value or option per its own parsing).
+
+`--decode` (also accepted at any position) makes `user`, `pass`, and
+`attr -a <key>` decode the stored value from base64 before printing or copying
+it. Whitespace inside the value is ignored, so wrapped base64 is accepted, and
+both padded and unpadded standard base64 work. Decoded bytes are written to
+stdout exactly as they are (no added newline), so a file stored with
+`setattr -file` round-trips byte-for-byte. `--decode` without `-a` on `attr`
+is an error.
 
 The auth flags are recognized in any position on every command and are stripped
 from the command arguments:
@@ -101,18 +111,19 @@ from the command arguments:
   rejected.
 
 Because `--master-password` reads from standard input, it cannot be combined
-with `add -p`, `set -p`, or `setattr -stdin` on piped (non-TTY) stdin, where the
-same stream is used for entry data. Supply the master password through
+with `add -p` or `set -p` on piped (non-TTY) stdin, where the same stream is
+used for entry data. Supply the master password through
 `KEEPASS_MASTER_PASSWORD` instead; the piped input is then consumed solely as
 the entry value.
 
-For `setattr`, `-stdin` and `-p` are recognized in any order; the value is the
-first token that is not a flag. With `-stdin`, `kp` reads all of standard input
-until EOF and stores the complete content, preserving internal newlines (for
-example base64 output wrapped at 76 columns). At most one trailing `LF` or
-`CRLF` is removed. Interactive input must be terminated with `Ctrl-D`. Use
-`-stdin` for long values: command-line arguments are limited by the operating
-system's argument-size limit.
+For `setattr`, `-file`/`--file` and `-p` are recognized in any order; the value
+is the first token that is not a flag. With `-file`/`--file <path>`, `kp` reads
+the named file and stores its content as standard base64 on one line with no
+whitespace, equivalent to `base64 -w 0 <path>`. This replaces the old `-stdin`
+option, avoids the OS argument-size limit, and the `--decode` read option
+returns the original file bytes. Both `-file` and `--file` (and the
+`-file=<path>`/`--file=<path>` forms) are accepted. The empty file path and
+combining `-file` with a positional value are rejected.
 
 With `kp attr` and no `-a`, all attribute names are listed; protected fields
 (such as the password) are marked with ` (protected)`.
@@ -163,10 +174,16 @@ Get a custom attribute:
 kp attr work/gmail -a api_key
 ```
 
-Store a long multiline attribute, for example wrapped base64 output:
+Store a file (for example an SSH key) as single-line base64:
 
 ```bash
-base64 secret.bin | kp setattr work/gmail blob -stdin
+kp setattr work/gmail ssh_key -file ~/.ssh/id_ed25519
+```
+
+Retrieve it back exactly as it was:
+
+```bash
+kp attr work/gmail -a ssh_key --decode --no-clipboard > id_ed25519
 ```
 
 Create a new entry:
