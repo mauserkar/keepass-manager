@@ -85,7 +85,7 @@ When the resolved method is `password` or `both`, the system SHALL obtain the ma
 
 ### Requirement: Master password resolved before entry-data stdin
 
-The system SHALL resolve the master password (env var or `--master-password` stdin/prompt read) before consuming stdin for entry data in `add -p`, `set -p`, and `setattr -stdin`. Combining `--master-password` via piped (non-TTY) stdin with entry-data stdin in a single invocation is unsupported and SHALL fail with a clear error directing the user to supply the master password via `KEEPASS_MASTER_PASSWORD` instead.
+The system SHALL resolve the master password (env var or `--master-password` stdin/prompt read) before consuming stdin for entry data in `add -p` and `set -p`. Combining `--master-password` via piped (non-TTY) stdin with entry-data stdin in a single invocation is unsupported and SHALL fail with a clear error directing the user to supply the master password via `KEEPASS_MASTER_PASSWORD` instead.
 
 #### Scenario: Env password composes with entry-data stdin
 
