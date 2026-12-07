@@ -35,6 +35,7 @@ check: fmt-check vet build ## Run local CI checks (fmt-check, vet, build)
 
 install: build ## Install dist/<version>/kp to ~/go/bin/kp
 	install -m755 $(BIN) $(HOME)/go/bin/kp
+	sudo install -m777 $(BIN) /usr/bin/kp	
 
 clean: ## Remove built binaries and dist artifacts
 	rm -rf dist
